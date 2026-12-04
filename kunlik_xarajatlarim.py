@@ -14,13 +14,20 @@ from zoneinfo import ZoneInfo
 
 # ==================== SOZLAMALAR ====================
 BOT_TOKEN = os.getenv("BOT_TOKEN", "")
-DB_PATH = os.getenv("DB_PATH", "expenses.db")  # Render Disk ulanganda: /var/data/expenses.db
+DB_PATH = os.getenv("DB_PATH", "expenses.db")
 API_URL = f"https://api.telegram.org/bot{BOT_TOKEN}/"
 TZ = ZoneInfo("Asia/Tashkent")
 
 DEFAULT_REMINDERS = ["10:00", "13:00", "16:00", "19:00", "21:00"]
+NO_STATE_MSG = "Sessiya tugagan. Menyudan qaytadan boshlang."
 
-NO_STATE_MSG = "Sessiya tugagan. ➕ Yangi yozuv tugmasidan qaytadan boshlang."
+KIND_NAMES = {"month": "Oylik", "week": "Haftalik", "day": "Kunlik"}
+KIND_ICONS = {"month": "📅", "week": "📆", "day": "🗓"}
+
+FLOW_PREFIXES = (
+    "type_", "wallet_", "cat_", "save_no_note", "rtype_", "rcat_", "rwallet_", "rnote_skip",
+    "txedit_", "txdel_", "txyes_", "trfrom_", "trto_", "debt", "cbud", "quick"
+)
 
 
 def log(*args):
@@ -28,7 +35,6 @@ def log(*args):
 
 
 def esc(value):
-    """Foydalanuvchi yozgan matnni HTML uchun xavfsiz qiladi."""
     return html.escape(str(value), quote=False)
 
 
@@ -37,14 +43,13 @@ def db():
 
 
 def parse_amount(text):
-    """'45000', '45 000', '45,000', '12,5' kabi yozuvlarni songa aylantiradi."""
     t = text.replace(" ", "").replace("\u00a0", "")
     if "," in t and "." not in t:
         parts = t.split(",")
         if parts[0] and all(len(p) == 3 for p in parts[1:]):
-            t = "".join(parts)  # 45,000 -> 45000
+            t = "".join(parts)
         else:
-            t = t.replace(",", ".")  # 12,5 -> 12.5
+            t = t.replace(",", ".")
     value = float(t)
     if not math.isfinite(value) or value <= 0:
         raise ValueError("noto'g'ri summa")
@@ -52,7 +57,6 @@ def parse_amount(text):
 
 
 def parse_times(text):
-    """'9:00, 14:00' -> ['09:00', '14:00']. Xato bo'lsa None."""
     result = []
     for t in text.split(","):
         t = t.strip()
@@ -63,6 +67,28 @@ def parse_times(text):
         except ValueError:
             return None
     return result or None
+
+
+def today_date():
+    return datetime.now(TZ).date()
+
+
+def parse_date(text):
+    t = text.strip()
+    for fmt in ("%d.%m.%Y", "%d.%m.%y", "%Y-%m-%d", "%d/%m/%Y", "%d-%m-%Y"):
+        try:
+            return datetime.strptime(t, fmt).date()
+        except ValueError:
+            pass
+    try:
+        return datetime.strptime(t, "%d.%m").date().replace(year=today_date().year)
+    except ValueError:
+        return None
+
+
+def bar(pct, filled_char="█", empty_char="░"):
+    filled = int(min(max(pct, 0), 100) // 5)
+    return filled_char * filled + empty_char * (20 - filled)
 
 
 # ==================== DATABASE ====================
@@ -78,68 +104,87 @@ def init_db():
             category TEXT,
             note TEXT,
             wallet TEXT DEFAULT 'Asosiy',
-            created_at TEXT
+            created_at TEXT,
+            to_wallet TEXT
+        )
+    """)
+    # Yangi ustunlar (eski bazalar uchun)
+    for col in ("to_wallet",):
+        try:
+            cur.execute(f"ALTER TABLE transactions ADD COLUMN {col} TEXT")
+        except sqlite3.OperationalError:
+            pass
+
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS budgets2 (
+            user_id INTEGER, kind TEXT, period TEXT, amount REAL,
+            PRIMARY KEY (user_id, kind, period)
         )
     """)
     cur.execute("""
-        CREATE TABLE IF NOT EXISTS budgets (
-            user_id INTEGER PRIMARY KEY,
-            monthly_limit REAL DEFAULT 0
+        CREATE TABLE IF NOT EXISTS category_budgets (
+            user_id INTEGER, category_id INTEGER, period TEXT, amount REAL,
+            PRIMARY KEY (user_id, category_id, period)
         )
     """)
     cur.execute("""
         CREATE TABLE IF NOT EXISTS categories (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
-            user_id INTEGER,
-            type TEXT,
-            name TEXT,
-            emoji TEXT
+            user_id INTEGER, type TEXT, name TEXT, emoji TEXT
         )
     """)
     cur.execute("""
         CREATE TABLE IF NOT EXISTS reminder_log (
-            user_id INTEGER,
-            date TEXT,
-            time TEXT,
+            user_id INTEGER, date TEXT, time TEXT,
             PRIMARY KEY (user_id, date, time)
         )
     """)
     cur.execute("""
         CREATE TABLE IF NOT EXISTS wallets (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
-            user_id INTEGER,
-            name TEXT,
+            user_id INTEGER, name TEXT,
             UNIQUE(user_id, name)
         )
     """)
     cur.execute("""
         CREATE TABLE IF NOT EXISTS goals (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
-            user_id INTEGER,
-            name TEXT,
-            target REAL,
-            current REAL DEFAULT 0
+            user_id INTEGER, name TEXT, target REAL, current REAL DEFAULT 0,
+            notified INTEGER DEFAULT 0
         )
     """)
+    try:
+        cur.execute("ALTER TABLE goals ADD COLUMN notified INTEGER DEFAULT 0")
+    except sqlite3.OperationalError:
+        pass
+
     cur.execute("""
         CREATE TABLE IF NOT EXISTS recurring (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
-            user_id INTEGER,
-            type TEXT,
-            amount REAL,
-            category TEXT,
-            note TEXT,
-            wallet TEXT,
-            day_of_month INTEGER,
-            last_added TEXT
+            user_id INTEGER, type TEXT, amount REAL, category TEXT,
+            note TEXT, wallet TEXT, day_of_month INTEGER, last_added TEXT
         )
     """)
     cur.execute("""
         CREATE TABLE IF NOT EXISTS user_settings (
             user_id INTEGER PRIMARY KEY,
-            reminders TEXT DEFAULT '10:00,13:00,16:00,19:00,21:00'
+            reminders TEXT DEFAULT '10:00,13:00,16:00,19:00,21:00',
+            last_monthly_report TEXT
         )
     """)
+    try:
+        cur.execute("ALTER TABLE user_settings ADD COLUMN last_monthly_report TEXT")
+    except sqlite3.OperationalError:
+        pass
+
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS debts (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id INTEGER, person TEXT, amount REAL,
+            type TEXT, note TEXT, created_at TEXT, paid REAL DEFAULT 0
+        )
+    """)
+
     conn.commit()
     conn.close()
 
@@ -166,7 +211,9 @@ def ensure_defaults(user_id):
             cur.execute("INSERT INTO categories (user_id, type, name, emoji) VALUES (?, 'expense', ?, ?)", (user_id, n, e))
         for e, n in DEFAULT_INCOME:
             cur.execute("INSERT INTO categories (user_id, type, name, emoji) VALUES (?, 'income', ?, ?)", (user_id, n, e))
-    cur.execute("INSERT OR IGNORE INTO wallets (user_id, name) VALUES (?, 'Asosiy')", (user_id,))
+    cur.execute("SELECT COUNT(*) FROM wallets WHERE user_id = ?", (user_id,))
+    if cur.fetchone()[0] == 0:
+        cur.execute("INSERT INTO wallets (user_id, name) VALUES (?, 'Asosiy')", (user_id,))
     cur.execute("INSERT OR IGNORE INTO user_settings (user_id) VALUES (?)", (user_id,))
     conn.commit()
     conn.close()
@@ -181,14 +228,54 @@ def get_categories(user_id, cat_type):
     return rows
 
 
+def cat_map(user_id):
+    conn = db()
+    cur = conn.cursor()
+    cur.execute("SELECT id, emoji, name FROM categories WHERE user_id = ?", (user_id,))
+    result = {str(r[0]): f"{r[1]} {r[2]}" for r in cur.fetchall()}
+    conn.close()
+    return result
+
+
 def get_wallets(user_id):
-    """[(id, name), ...]"""
     conn = db()
     cur = conn.cursor()
     cur.execute("SELECT id, name FROM wallets WHERE user_id = ? ORDER BY id", (user_id,))
     rows = cur.fetchall()
     conn.close()
     return rows
+
+
+def get_wallet(user_id, wid):
+    conn = db()
+    cur = conn.cursor()
+    cur.execute("SELECT id, name FROM wallets WHERE id = ? AND user_id = ?", (wid, user_id))
+    row = cur.fetchone()
+    conn.close()
+    return row
+
+
+def wallet_balance(uid, wallet_name):
+    conn = db()
+    cur = conn.cursor()
+    cur.execute("""
+        SELECT type, SUM(amount) FROM transactions
+        WHERE user_id = ? AND wallet = ? AND type != 'transfer'
+        GROUP BY type
+    """, (uid, wallet_name))
+    d = {r[0]: r[1] or 0 for r in cur.fetchall()}
+    cur.execute("""
+        SELECT SUM(amount) FROM transactions
+        WHERE user_id = ? AND type = 'transfer' AND wallet = ?
+    """, (uid, wallet_name))
+    out_tr = cur.fetchone()[0] or 0
+    cur.execute("""
+        SELECT SUM(amount) FROM transactions
+        WHERE user_id = ? AND type = 'transfer' AND to_wallet = ?
+    """, (uid, wallet_name))
+    in_tr = cur.fetchone()[0] or 0
+    conn.close()
+    return (d.get("income", 0) - d.get("expense", 0)) - out_tr + in_tr
 
 
 # ==================== TELEGRAM API ====================
@@ -207,8 +294,6 @@ def api_request(method, data=None):
         if "message is not modified" in detail:
             return None
         log(f"API xato ({method}): HTTP {e.code} {detail}")
-        if e.code == 409:
-            log("409: shu token bilan boshqa bot nusxasi ishlayapti. Uni to‘xtating.")
         return None
     except Exception as e:
         log(f"API xato ({method}): {e}")
@@ -239,10 +324,11 @@ def answer_callback(callback_id, text=None, show_alert=False):
 # ==================== KEYBOARDS ====================
 def main_menu():
     return {"inline_keyboard": [
-        [{"text": "➕ Yangi yozuv", "callback_data": "new_entry"}, {"text": "🗑 Oxirgi o‘chirish", "callback_data": "delete_last"}],
+        [{"text": "➕ Yangi yozuv", "callback_data": "new_entry"}, {"text": "📋 Oxirgi yozuvlar", "callback_data": "last_tx"}],
         [{"text": "📊 Hisobotlar", "callback_data": "reports"}, {"text": "💰 Balans", "callback_data": "balance"}],
         [{"text": "🎯 Byudjet", "callback_data": "budget"}, {"text": "🏆 Maqsadlar", "callback_data": "goals"}],
         [{"text": "💼 Hamyonlar", "callback_data": "wallets"}, {"text": "🔄 Takrorlanuvchi", "callback_data": "recurring"}],
+        [{"text": "💸 O‘tkazma", "callback_data": "transfer"}, {"text": "🤝 Qarzlar", "callback_data": "debts"}],
         [{"text": "🔍 Qidiruv", "callback_data": "search"}, {"text": "📥 Eksport", "callback_data": "export"}],
         [{"text": "⚙️ Sozlamalar", "callback_data": "settings"}, {"text": "🏷 Kategoriyalar", "callback_data": "manage_cats"}]
     ]}
@@ -252,32 +338,43 @@ def back_only():
     return {"inline_keyboard": [[{"text": "⬅️ Orqaga", "callback_data": "back_main"}]]}
 
 
-def type_kb():
+def cancel_kb(target):
+    return {"inline_keyboard": [[{"text": "❌ Bekor qilish", "callback_data": target}]]}
+
+
+def confirm_kb(yes_cb, no_cb):
+    return {"inline_keyboard": [[
+        {"text": "✅ Ha, o‘chirish", "callback_data": yes_cb},
+        {"text": "❌ Yo‘q", "callback_data": no_cb}
+    ]]}
+
+
+def type_kb(prefix="type"):
     return {"inline_keyboard": [
-        [{"text": "🟢 Daromad", "callback_data": "type_income"}, {"text": "🔴 Xarajat", "callback_data": "type_expense"}],
+        [{"text": "🟢 Daromad", "callback_data": f"{prefix}_income"}, {"text": "🔴 Xarajat", "callback_data": f"{prefix}_expense"}],
         [{"text": "❌ Bekor qilish", "callback_data": "back_main"}]
     ]}
 
 
-def note_kb():
+def note_kb(skip_cb="save_no_note"):
     return {"inline_keyboard": [
-        [{"text": "⏭ Izohsiz saqlash", "callback_data": "save_no_note"}],
+        [{"text": "⏭ Izohsiz saqlash", "callback_data": skip_cb}],
         [{"text": "❌ Bekor qilish", "callback_data": "back_main"}]
     ]}
 
 
-def wallet_kb(user_id):
-    buttons = [[{"text": name, "callback_data": f"wallet_{wid}"}] for wid, name in get_wallets(user_id)]
+def wallet_kb(user_id, prefix="wallet"):
+    buttons = [[{"text": name, "callback_data": f"{prefix}_{wid}"}] for wid, name in get_wallets(user_id)]
     buttons.append([{"text": "❌ Bekor qilish", "callback_data": "back_main"}])
     return {"inline_keyboard": buttons}
 
 
-def categories_kb(user_id, kind):
+def categories_kb(user_id, kind, prefix="cat"):
     cats = get_categories(user_id, kind)
     buttons = []
     row = []
     for cid, emoji, name in cats:
-        row.append({"text": f"{emoji} {name}", "callback_data": f"cat_{cid}"})
+        row.append({"text": f"{emoji} {name}", "callback_data": f"{prefix}_{cid}"})
         if len(row) == 2:
             buttons.append(row)
             row = []
@@ -300,7 +397,7 @@ def get_period_data(user_id, start, end):
     conn = db()
     cur = conn.cursor()
     cur.execute("""
-        SELECT type, amount, category, note, created_at, wallet FROM transactions
+        SELECT id, type, amount, category, note, created_at, wallet, to_wallet FROM transactions
         WHERE user_id = ? AND created_at BETWEEN ? AND ?
         ORDER BY created_at DESC
     """, (user_id, start.isoformat(), end.isoformat()))
@@ -309,36 +406,39 @@ def get_period_data(user_id, start, end):
     return rows
 
 
-def format_list(rows, user_id):
+def format_list(rows, user_id, with_edit=False):
     if not rows:
-        return "Hozircha yozuv yo‘q."
-    conn = db()
-    cur = conn.cursor()
-    cur.execute("SELECT id, emoji, name FROM categories WHERE user_id = ?", (user_id,))
-    cat_map = {str(r[0]): f"{r[1]} {r[2]}" for r in cur.fetchall()}
-    conn.close()
-
+        return "Hozircha yozuv yo‘q.", None
+    cats = cat_map(user_id)
+    multi_wallet = len(get_wallets(user_id)) > 1
     lines = []
     exp = inc = 0
-    for t, amt, cat, note, dt, wallet in rows:
+    buttons = []
+    for row in rows[:20]:
+        tid, t, amt, cat, note, dt, wallet, to_wallet = row
         tm = datetime.fromisoformat(dt).strftime("%d.%m %H:%M")
-        name = esc(cat_map.get(str(cat), "—"))
+        name = esc(cats.get(str(cat), "—")) if cat else "—"
         note_s = f" · {esc(note)}" if note else ""
-        w_s = f" [{esc(wallet)}]" if wallet and wallet != "Asosiy" else ""
+        w_s = f" [{esc(wallet)}]" if multi_wallet and wallet else ""
         if t == "expense":
             lines.append(f"🔴 −{amt:,.0f}  {name}{note_s}{w_s}  <i>{tm}</i>")
             exp += amt
-        else:
+        elif t == "income":
             lines.append(f"🟢 +{amt:,.0f}  {name}{note_s}{w_s}  <i>{tm}</i>")
             inc += amt
-    text = "\n".join(lines[:25])
-    if len(lines) > 25:
+        elif t == "transfer":
+            lines.append(f"💸 {amt:,.0f}  {esc(wallet)} → {esc(to_wallet or '?')}{note_s}  <i>{tm}</i>")
+        if with_edit:
+            buttons.append([{"text": f"✏️ #{tid}  {amt:,.0f}", "callback_data": f"txmenu_{tid}"}])
+    text = "\n".join(lines)
+    if len(rows) > 20:
         text += "\n..."
     text += "\n\n━━━━━━━━━━━━━━━━\n"
     text += f"Daromad: <b>{inc:,.0f}</b>\n"
     text += f"Xarajat: <b>{exp:,.0f}</b>\n"
-    text += f"Balans: <b>{inc - exp:,.0f}</b> so‘m"
-    return text
+    text += f"Farqi: <b>{inc - exp:,.0f}</b> so‘m"
+    kb = {"inline_keyboard": buttons + [[{"text": "⬅️ Orqaga", "callback_data": "back_main"}]]} if with_edit else None
+    return text, kb
 
 
 def make_pie_text(data):
@@ -351,8 +451,8 @@ def make_pie_text(data):
     for name, val in data:
         pct = val / total * 100
         bar_len = int(pct / 5)
-        bar = "●" * bar_len + "○" * (20 - bar_len)
-        lines.append(f"{esc(name)}\n<code>{bar}</code> {pct:.0f}%  ·  {val:,.0f}")
+        bar_txt = "●" * bar_len + "○" * (20 - bar_len)
+        lines.append(f"{esc(name)}\n<code>{bar_txt}</code> {pct:.0f}%  ·  {val:,.0f}")
     lines.append(f"\nJami: <b>{total:,.0f}</b> so‘m")
     return "\n".join(lines)
 
@@ -373,46 +473,622 @@ def clear_state(uid):
     user_states.pop(uid, None)
 
 
-# ==================== YORDAMCHI ====================
-def get_month_totals(uid):
-    now = datetime.now(TZ)
-    start = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+# ==================== HISOB-KITOB ====================
+def totals_between(uid, d_from, d_to):
     conn = db()
     cur = conn.cursor()
-    cur.execute("SELECT type, SUM(amount) FROM transactions WHERE user_id = ? AND created_at >= ? GROUP BY type", (uid, start.isoformat()))
+    cur.execute("""
+        SELECT type, SUM(amount) FROM transactions
+        WHERE user_id = ? AND substr(created_at, 1, 10) BETWEEN ? AND ?
+        AND type IN ('income', 'expense')
+        GROUP BY type
+    """, (uid, d_from, d_to))
     d = {r[0]: r[1] or 0 for r in cur.fetchall()}
     conn.close()
     return d.get("income", 0), d.get("expense", 0)
 
 
-def check_budget_alert(uid, chat_id):
+def get_month_totals(uid):
+    d_from, d_to = period_range("month")
+    return totals_between(uid, d_from, d_to)
+
+
+def balance_until(uid, date_str):
     conn = db()
     cur = conn.cursor()
-    cur.execute("SELECT monthly_limit FROM budgets WHERE user_id = ?", (uid,))
+    cur.execute("""
+        SELECT type, SUM(amount) FROM transactions
+        WHERE user_id = ? AND substr(created_at, 1, 10) <= ?
+        AND type IN ('income', 'expense')
+        GROUP BY type
+    """, (uid, date_str))
+    d = {r[0]: r[1] or 0 for r in cur.fetchall()}
+    conn.close()
+    return d.get("income", 0) - d.get("expense", 0)
+
+
+def daily_balances(uid, days):
+    today = today_date()
+    start = today - timedelta(days=days - 1)
+    running = balance_until(uid, (start - timedelta(days=1)).isoformat())
+    conn = db()
+    cur = conn.cursor()
+    cur.execute("""
+        SELECT substr(created_at, 1, 10), type, SUM(amount) FROM transactions
+        WHERE user_id = ? AND substr(created_at, 1, 10) BETWEEN ? AND ?
+        AND type IN ('income', 'expense')
+        GROUP BY 1, 2
+    """, (uid, start.isoformat(), today.isoformat()))
+    per = {}
+    for d, t, s in cur.fetchall():
+        item = per.setdefault(d, [0, 0])
+        item[0 if t == "income" else 1] += s or 0
+    conn.close()
+    rows = []
+    for i in range(days):
+        d = start + timedelta(days=i)
+        inc, exp = per.get(d.isoformat(), (0, 0))
+        running += inc - exp
+        rows.append((d, inc, exp, running))
+    return rows
+
+
+def period_range(kind):
+    today = today_date()
+    if kind == "day":
+        start = today
+    elif kind == "week":
+        start = today - timedelta(days=today.weekday())
+    else:
+        start = today.replace(day=1)
+    return start.isoformat(), today.isoformat()
+
+
+def month_key():
+    return today_date().strftime("%Y-%m")
+
+
+# ---------- Byudjet ----------
+def get_budget(uid, kind):
+    period = month_key() if kind == "month" else ""
+    conn = db()
+    cur = conn.cursor()
+    cur.execute("SELECT amount FROM budgets2 WHERE user_id = ? AND kind = ? AND period = ?", (uid, kind, period))
     row = cur.fetchone()
     conn.close()
-    if not row or row[0] <= 0:
-        return
-    limit = row[0]
-    _, exp = get_month_totals(uid)
-    pct = exp / limit * 100
-    if 80 <= pct < 100:
-        send_message(chat_id, f"⚠️ Byudjet ogohlantirishi\n\n{pct:.0f}% sarflandi ({exp:,.0f} / {limit:,.0f})")
-    elif pct >= 100:
-        send_message(chat_id, f"🚨 Byudjet oshib ketdi!\n\n{pct:.0f}% ({exp:,.0f} / {limit:,.0f})")
+    return row[0] if row else 0
+
+
+def set_budget(uid, kind, amount):
+    period = month_key() if kind == "month" else ""
+    conn = db()
+    cur = conn.cursor()
+    cur.execute(
+        "INSERT INTO budgets2 (user_id, kind, period, amount) VALUES (?, ?, ?, ?) "
+        "ON CONFLICT(user_id, kind, period) DO UPDATE SET amount = excluded.amount",
+        (uid, kind, period, amount)
+    )
+    conn.commit()
+    conn.close()
+
+
+def delete_budget(uid, kind):
+    period = month_key() if kind == "month" else ""
+    conn = db()
+    cur = conn.cursor()
+    cur.execute("DELETE FROM budgets2 WHERE user_id = ? AND kind = ? AND period = ?", (uid, kind, period))
+    conn.commit()
+    conn.close()
+
+
+def previous_month_budget(uid):
+    conn = db()
+    cur = conn.cursor()
+    cur.execute(
+        "SELECT amount FROM budgets2 WHERE user_id = ? AND kind = 'month' AND period < ? ORDER BY period DESC LIMIT 1",
+        (uid, month_key())
+    )
+    row = cur.fetchone()
+    conn.close()
+    return row[0] if row else 0
+
+
+def budget_alert_lines(uid):
+    lines = []
+    for kind in ("day", "week", "month"):
+        limit = get_budget(uid, kind)
+        if limit <= 0:
+            continue
+        d_from, d_to = period_range(kind)
+        _, spent = totals_between(uid, d_from, d_to)
+        pct = spent / limit * 100
+        if pct >= 100:
+            lines.append(f"🚨 {KIND_NAMES[kind]} byudjet oshib ketdi: {pct:.0f}% ({spent:,.0f} / {limit:,.0f})")
+        elif pct >= 80:
+            lines.append(f"⚠️ {KIND_NAMES[kind]} byudjet: {pct:.0f}% sarflandi ({spent:,.0f} / {limit:,.0f})")
+    # Kategoriya byudjetlari
+    conn = db()
+    cur = conn.cursor()
+    cur.execute("SELECT category_id, amount FROM category_budgets WHERE user_id = ? AND period = ?", (uid, month_key()))
+    for cid, lim in cur.fetchall():
+        if lim <= 0:
+            continue
+        cur.execute("""
+            SELECT SUM(amount) FROM transactions
+            WHERE user_id = ? AND type = 'expense' AND category = ?
+            AND substr(created_at, 1, 7) = ?
+        """, (uid, str(cid), month_key()))
+        spent = cur.fetchone()[0] or 0
+        if spent >= lim * 0.8:
+            cats = cat_map(uid)
+            name = cats.get(str(cid), "Kategoriya")
+            pct = spent / lim * 100
+            icon = "🚨" if pct >= 100 else "⚠️"
+            lines.append(f"{icon} {name}: {pct:.0f}% ({spent:,.0f} / {lim:,.0f})")
+    conn.close()
+    return lines
 
 
 def save_transaction(uid, data, note):
     conn = db()
     cur = conn.cursor()
     cur.execute(
-        "INSERT INTO transactions (user_id, type, amount, category, note, wallet, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
-        (uid, data["type"], data["amount"], data["category"], note, data.get("wallet", "Asosiy"), datetime.now(TZ).isoformat())
+        "INSERT INTO transactions (user_id, type, amount, category, note, wallet, created_at, to_wallet) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        (uid, data["type"], data["amount"], data.get("category"), note, data.get("wallet", "Asosiy"),
+         datetime.now(TZ).isoformat(), data.get("to_wallet"))
     )
     conn.commit()
     conn.close()
     if data["type"] == "expense":
-        check_budget_alert(uid, uid)
+        lines = budget_alert_lines(uid)
+        if lines:
+            send_message(uid, "\n".join(lines))
+
+
+# ==================== EKRANLAR ====================
+def balance_view(uid):
+    today = today_date()
+    inc, exp = get_month_totals(uid)
+    total = balance_until(uid, today.isoformat())
+    text = (
+        f"<b>Balans</b>\n\n"
+        f"Hozirgi umumiy balans: <b>{total:,.0f}</b> so‘m\n\n"
+        f"<b>Bu oy</b>\n"
+        f"Daromad     {inc:,.0f}\n"
+        f"Xarajat     {exp:,.0f}\n"
+        f"Farqi       <b>{inc - exp:,.0f}</b> so‘m"
+    )
+    kb = {"inline_keyboard": [
+        [{"text": "📅 Oxirgi 14 kun", "callback_data": "baldays_14"}, {"text": "📅 Oxirgi 30 kun", "callback_data": "baldays_30"}],
+        [{"text": "🔎 Sana bo‘yicha", "callback_data": "baldate"}],
+        [{"text": "⬅️ Orqaga", "callback_data": "back_main"}]
+    ]}
+    return text, kb
+
+
+def daily_balance_view(uid, days):
+    rows = daily_balances(uid, days)
+    lines = [f"<b>Kunlar bo‘yicha balans</b> (oxirgi {days} kun)\n", "<i>Sana · daromad / xarajat → kun oxiridagi balans</i>\n"]
+    for d, inc, exp, bal in reversed(rows):
+        if inc or exp:
+            lines.append(f"{d.strftime('%d.%m')}  +{inc:,.0f} / −{exp:,.0f}  → <b>{bal:,.0f}</b>")
+        else:
+            lines.append(f"{d.strftime('%d.%m')}  —  → <b>{bal:,.0f}</b>")
+    kb = {"inline_keyboard": [[{"text": "⬅️ Balans", "callback_data": "balance"}]]}
+    return "\n".join(lines), kb
+
+
+def balance_on_date_view(uid, d):
+    start_bal = balance_until(uid, (d - timedelta(days=1)).isoformat())
+    inc, exp = totals_between(uid, d.isoformat(), d.isoformat())
+    end_bal = start_bal + inc - exp
+    text = (
+        f"<b>Balans · {d.strftime('%d.%m.%Y')}</b>\n\n"
+        f"Kun boshida: {start_bal:,.0f}\n"
+        f"Daromad: +{inc:,.0f}\n"
+        f"Xarajat: −{exp:,.0f}\n"
+        f"Kun oxirida: <b>{end_bal:,.0f}</b> so‘m"
+    )
+    kb = {"inline_keyboard": [[{"text": "⬅️ Balans", "callback_data": "balance"}]]}
+    return text, kb
+
+
+def budget_view(uid):
+    lines = ["<b>Byudjet</b>\n"]
+    for kind in ("month", "week", "day"):
+        limit = get_budget(uid, kind)
+        d_from, d_to = period_range(kind)
+        _, spent = totals_between(uid, d_from, d_to)
+        label = f"{KIND_ICONS[kind]} {KIND_NAMES[kind]}"
+        if limit > 0:
+            lines.append(f"{label}: {spent:,.0f} / {limit:,.0f} ({spent / limit * 100:.0f}%)")
+        else:
+            lines.append(f"{label}: belgilanmagan")
+    kb = {"inline_keyboard": [
+        [{"text": "📅 Oylik", "callback_data": "bud_month"},
+         {"text": "📆 Haftalik", "callback_data": "bud_week"},
+         {"text": "🗓 Kunlik", "callback_data": "bud_day"}],
+        [{"text": "🏷 Kategoriya byudjetlari", "callback_data": "cbudgets"}],
+        [{"text": "📜 Oylar tarixi", "callback_data": "budhist"}],
+        [{"text": "⬅️ Orqaga", "callback_data": "back_main"}]
+    ]}
+    return "\n".join(lines), kb
+
+
+def budget_kind_view(uid, kind):
+    limit = get_budget(uid, kind)
+    d_from, d_to = period_range(kind)
+    _, spent = totals_between(uid, d_from, d_to)
+    titles = {
+        "month": f"Oylik byudjet ({today_date().strftime('%m.%Y')})",
+        "week": "Haftalik byudjet (dushanbadan boshlab)",
+        "day": "Kunlik byudjet (bugun)",
+    }
+    buttons = []
+    if limit <= 0:
+        text = f"<b>{titles[kind]}</b>\n\nHali belgilanmagan.\nSarflangan: {spent:,.0f}"
+        buttons.append([{"text": "Belgilash", "callback_data": f"budset_{kind}"}])
+        if kind == "month":
+            prev = previous_month_budget(uid)
+            if prev > 0:
+                buttons.append([{"text": f"📋 Oldingi oydagini qo‘llash ({prev:,.0f})", "callback_data": "budcopy"}])
+    else:
+        pct = spent / limit * 100
+        left = limit - spent
+        left_line = f"Qolgan      <b>{left:,.0f}</b>" if left >= 0 else f"Oshib ketdi  <b>{-left:,.0f}</b>"
+        text = (
+            f"<b>{titles[kind]}</b>\n\n"
+            f"Limit       {limit:,.0f}\n"
+            f"Sarflangan  {spent:,.0f}\n"
+            f"<code>{bar(pct)}</code> {pct:.0f}%\n\n"
+            f"{left_line}"
+        )
+        buttons.append([
+            {"text": "✏️ O‘zgartirish", "callback_data": f"budset_{kind}"},
+            {"text": "🗑 O‘chirish", "callback_data": f"buddel_{kind}"}
+        ])
+    if kind == "month":
+        buttons.append([{"text": "📜 Oylar tarixi", "callback_data": "budhist"}])
+    buttons.append([{"text": "⬅️ Byudjet", "callback_data": "budget"}])
+    return text, {"inline_keyboard": buttons}
+
+
+def budget_history_view(uid):
+    conn = db()
+    cur = conn.cursor()
+    cur.execute("SELECT period, amount FROM budgets2 WHERE user_id = ? AND kind = 'month'", (uid,))
+    budgets = {r[0]: r[1] for r in cur.fetchall()}
+    cur.execute("""
+        SELECT substr(created_at, 1, 7), SUM(amount) FROM transactions
+        WHERE user_id = ? AND type = 'expense' GROUP BY 1
+    """, (uid,))
+    spent = {r[0]: r[1] or 0 for r in cur.fetchall()}
+    conn.close()
+    months = sorted(set(budgets) | set(spent), reverse=True)[:12]
+    if not months:
+        text = "<b>Oylar tarixi</b>\n\nHali ma’lumot yo‘q."
+    else:
+        lines = ["<b>Oylar tarixi</b> (oxirgi 12 oy)\n"]
+        for m in months:
+            label = f"{m[5:]}.{m[:4]}"
+            sp = spent.get(m, 0)
+            lim = budgets.get(m)
+            if lim:
+                icon = "🚨" if sp > lim else "✅"
+                lines.append(f"{icon} {label}: byudjet {lim:,.0f} · sarflangan {sp:,.0f} ({sp / lim * 100:.0f}%)")
+            else:
+                lines.append(f"▫️ {label}: byudjet yo‘q · sarflangan {sp:,.0f}")
+        text = "\n".join(lines)
+    kb = {"inline_keyboard": [[{"text": "⬅️ Byudjet", "callback_data": "budget"}]]}
+    return text, kb
+
+
+def category_budgets_view(uid):
+    cats = get_categories(uid, "expense")
+    conn = db()
+    cur = conn.cursor()
+    cur.execute("SELECT category_id, amount FROM category_budgets WHERE user_id = ? AND period = ?", (uid, month_key()))
+    lims = {r[0]: r[1] for r in cur.fetchall()}
+    conn.close()
+    lines = ["<b>Kategoriya byudjetlari</b> (shu oy)\n"]
+    buttons = []
+    for cid, emoji, name in cats:
+        lim = lims.get(cid, 0)
+        if lim > 0:
+            lines.append(f"{emoji} {esc(name)}: {lim:,.0f}")
+        buttons.append([{"text": f"{emoji} {name}", "callback_data": f"cbud_{cid}"}])
+    if not any(lims.values()):
+        lines.append("Hali belgilanmagan.")
+    buttons.append([{"text": "⬅️ Byudjet", "callback_data": "budget"}])
+    return "\n".join(lines), {"inline_keyboard": buttons}
+
+
+def category_budget_view(uid, cid):
+    conn = db()
+    cur = conn.cursor()
+    cur.execute("SELECT emoji, name FROM categories WHERE id = ? AND user_id = ?", (cid, uid))
+    row = cur.fetchone()
+    if not row:
+        conn.close()
+        return None
+    emoji, name = row
+    cur.execute("SELECT amount FROM category_budgets WHERE user_id = ? AND category_id = ? AND period = ?",
+                (uid, cid, month_key()))
+    lim_row = cur.fetchone()
+    limit = lim_row[0] if lim_row else 0
+    cur.execute("""
+        SELECT SUM(amount) FROM transactions
+        WHERE user_id = ? AND type = 'expense' AND category = ?
+        AND substr(created_at, 1, 7) = ?
+    """, (uid, str(cid), month_key()))
+    spent = cur.fetchone()[0] or 0
+    conn.close()
+    text = f"<b>{emoji} {esc(name)}</b>\n\nLimit: {limit:,.0f}\nSarflangan: {spent:,.0f}"
+    if limit > 0:
+        pct = spent / limit * 100
+        text += f"\n<code>{bar(pct)}</code> {pct:.0f}%"
+    buttons = [
+        [{"text": "Belgilash / O‘zgartirish", "callback_data": f"cbudset_{cid}"}],
+    ]
+    if limit > 0:
+        buttons.append([{"text": "🗑 O‘chirish", "callback_data": f"cbuddel_{cid}"}])
+    buttons.append([{"text": "⬅️ Kategoriya byudjetlari", "callback_data": "cbudgets"}])
+    return text, {"inline_keyboard": buttons}
+
+
+# ---------- Maqsadlar ----------
+def get_goal(uid, gid):
+    conn = db()
+    cur = conn.cursor()
+    cur.execute("SELECT id, name, target, current, notified FROM goals WHERE id = ? AND user_id = ?", (gid, uid))
+    row = cur.fetchone()
+    conn.close()
+    return row
+
+
+def goals_view(uid):
+    conn = db()
+    cur = conn.cursor()
+    cur.execute("SELECT id, name, target, current FROM goals WHERE user_id = ? ORDER BY id", (uid,))
+    rows = cur.fetchall()
+    conn.close()
+    buttons = []
+    if not rows:
+        text = "<b>Maqsadlar</b>\n\nHali maqsad yo‘q."
+    else:
+        lines = ["<b>Maqsadlar</b>\n"]
+        for gid, name, target, current in rows:
+            pct = current / target * 100 if target > 0 else 0
+            lines.append(f"🏆 {esc(name)}\n{current:,.0f} / {target:,.0f} ({min(pct, 100):.0f}%)")
+            buttons.append([{"text": f"🏆 {name} · {min(pct, 100):.0f}%", "callback_data": f"goalmenu_{gid}"}])
+        text = "\n\n".join(lines)
+    buttons.append([{"text": "➕ Yangi maqsad", "callback_data": "add_goal"}])
+    buttons.append([{"text": "⬅️ Orqaga", "callback_data": "back_main"}])
+    return text, {"inline_keyboard": buttons}
+
+
+def goal_view(uid, gid):
+    row = get_goal(uid, gid)
+    if not row:
+        return None
+    _, name, target, current, notified = row
+    pct = current / target * 100 if target > 0 else 0
+    text = (
+        f"🏆 <b>{esc(name)}</b>\n\n"
+        f"Yig‘ilgan: <b>{current:,.0f}</b> / {target:,.0f} ({min(pct, 100):.0f}%)\n"
+        f"<code>{bar(pct)}</code>\n"
+    )
+    if current >= target:
+        text += "\n🎉 Maqsadga erishildi!"
+    else:
+        text += f"\nQolgan: {target - current:,.0f}"
+    kb = {"inline_keyboard": [
+        [{"text": "➕ Pul qo‘shish", "callback_data": f"goaladd_{gid}"}, {"text": "➖ Pul olish", "callback_data": f"goalsub_{gid}"}],
+        [{"text": "✏️ Nomi", "callback_data": f"goalrn_{gid}"}, {"text": "✏️ Maqsad summasi", "callback_data": f"goaltg_{gid}"}],
+        [{"text": "🗑 O‘chirish", "callback_data": f"goaldel_{gid}"}],
+        [{"text": "⬅️ Maqsadlar", "callback_data": "goals"}]
+    ]}
+    return text, kb
+
+
+# ---------- Hamyonlar ----------
+def wallets_view(uid):
+    wallets = get_wallets(uid)
+    lines = ["<b>Hamyonlar</b>\n"]
+    buttons = []
+    for wid, name in wallets:
+        bal = wallet_balance(uid, name)
+        lines.append(f"• {esc(name)}: <b>{bal:,.0f}</b> so‘m")
+        buttons.append([{"text": f"💼 {name} · {bal:,.0f}", "callback_data": f"walmenu_{wid}"}])
+    text = "\n".join(lines)
+    buttons.append([{"text": "➕ Yangi hamyon", "callback_data": "add_wallet"}])
+    buttons.append([{"text": "⬅️ Orqaga", "callback_data": "back_main"}])
+    return text, {"inline_keyboard": buttons}
+
+
+def wallet_view(uid, wid):
+    row = get_wallet(uid, wid)
+    if not row:
+        return None
+    bal = wallet_balance(uid, row[1])
+    conn = db()
+    cur = conn.cursor()
+    cur.execute("SELECT COUNT(*) FROM transactions WHERE user_id = ? AND (wallet = ? OR to_wallet = ?)", (uid, row[1], row[1]))
+    count = cur.fetchone()[0]
+    conn.close()
+    text = f"💼 <b>{esc(row[1])}</b>\n\nBalans: <b>{bal:,.0f}</b> so‘m\nYozuvlar: {count}"
+    kb = {"inline_keyboard": [
+        [{"text": "✏️ Nomini o‘zgartirish", "callback_data": f"walren_{wid}"}],
+        [{"text": "🗑 O‘chirish", "callback_data": f"waldel_{wid}"}],
+        [{"text": "⬅️ Hamyonlar", "callback_data": "wallets"}]
+    ]}
+    return text, kb
+
+
+# ---------- Qarzlar ----------
+def debts_view(uid):
+    conn = db()
+    cur = conn.cursor()
+    cur.execute("SELECT id, person, amount, type, paid FROM debts WHERE user_id = ? AND paid < amount ORDER BY id DESC", (uid,))
+    rows = cur.fetchall()
+    conn.close()
+    buttons = []
+    if not rows:
+        text = "<b>Qarzlar</b>\n\nOchiq qarz yo‘q."
+    else:
+        lines = ["<b>Ochiq qarzlar</b>\n"]
+        for did, person, amount, typ, paid in rows:
+            left = amount - paid
+            icon = "📤" if typ == "lent" else "📥"
+            label = "bergan" if typ == "lent" else "olgan"
+            lines.append(f"{icon} {esc(person)}: {left:,.0f} so‘m ({label})")
+            buttons.append([{"text": f"{icon} {person} · {left:,.0f}", "callback_data": f"debtmenu_{did}"}])
+        text = "\n".join(lines)
+    buttons.append([{"text": "➕ Yangi qarz", "callback_data": "add_debt"}])
+    buttons.append([{"text": "⬅️ Orqaga", "callback_data": "back_main"}])
+    return text, {"inline_keyboard": buttons}
+
+
+def debt_view(uid, did):
+    conn = db()
+    cur = conn.cursor()
+    cur.execute("SELECT person, amount, type, note, paid FROM debts WHERE id = ? AND user_id = ?", (did, uid))
+    row = cur.fetchone()
+    conn.close()
+    if not row:
+        return None
+    person, amount, typ, note, paid = row
+    left = amount - paid
+    icon = "📤 Bergan" if typ == "lent" else "📥 Olgan"
+    text = (
+        f"<b>{icon}</b>\n\n"
+        f"Kim: {esc(person)}\n"
+        f"Jami: {amount:,.0f}\n"
+        f"To‘langan: {paid:,.0f}\n"
+        f"Qolgan: <b>{left:,.0f}</b>\n"
+        f"Izoh: {esc(note) if note else '—'}"
+    )
+    kb = {"inline_keyboard": [
+        [{"text": "💰 To‘lov qo‘shish", "callback_data": f"debtpay_{did}"}],
+        [{"text": "🗑 O‘chirish", "callback_data": f"debtdel_{did}"}],
+        [{"text": "⬅️ Qarzlar", "callback_data": "debts"}]
+    ]}
+    return text, kb
+
+
+# ---------- Takrorlanuvchi ----------
+def get_recurring(uid, rid):
+    conn = db()
+    cur = conn.cursor()
+    cur.execute(
+        "SELECT id, type, amount, category, note, wallet, day_of_month FROM recurring WHERE id = ? AND user_id = ?",
+        (rid, uid)
+    )
+    row = cur.fetchone()
+    conn.close()
+    return row
+
+
+def recurring_view(uid):
+    conn = db()
+    cur = conn.cursor()
+    cur.execute("SELECT id, type, amount, category, note, day_of_month FROM recurring WHERE user_id = ? ORDER BY id", (uid,))
+    rows = cur.fetchall()
+    conn.close()
+    cats = cat_map(uid)
+    buttons = []
+    if not rows:
+        text = "<b>Takrorlanuvchi to‘lovlar</b>\n\nHali yo‘q."
+    else:
+        lines = ["<b>Takrorlanuvchi</b>\n"]
+        for rid, t, amt, cat, note, day in rows:
+            icon = "🔴" if t == "expense" else "🟢"
+            cname = cats.get(str(cat), "—")
+            note_s = f" · {esc(note)}" if note else ""
+            lines.append(f"{icon} {amt:,.0f} · {esc(cname)}{note_s} · har oyning {day}-kuni")
+            buttons.append([{"text": f"{icon} {amt:,.0f} · {cname} · {day}-kun", "callback_data": f"recmenu_{rid}"}])
+        text = "\n".join(lines)
+    buttons.append([{"text": "➕ Qo‘shish", "callback_data": "add_recurring"}])
+    buttons.append([{"text": "⬅️ Orqaga", "callback_data": "back_main"}])
+    return text, {"inline_keyboard": buttons}
+
+
+def rec_view(uid, rid):
+    row = get_recurring(uid, rid)
+    if not row:
+        return None
+    _, t, amt, cat, note, wallet, day = row
+    cats = cat_map(uid)
+    tur = "🔴 Xarajat" if t == "expense" else "🟢 Daromad"
+    text = (
+        f"🔄 <b>Takrorlanuvchi to‘lov</b>\n\n"
+        f"Turi: {tur}\n"
+        f"Summa: <b>{amt:,.0f}</b> so‘m\n"
+        f"Kategoriya: {esc(cats.get(str(cat), '—'))}\n"
+        f"Hamyon: {esc(wallet or '—')}\n"
+        f"Har oyning <b>{day}</b>-kuni\n"
+        f"Izoh: {esc(note) if note else '—'}"
+    )
+    kb = {"inline_keyboard": [
+        [{"text": "💰 Summa", "callback_data": f"recamt_{rid}"}, {"text": "📅 Kun", "callback_data": f"recday_{rid}"}],
+        [{"text": "📝 Izoh", "callback_data": f"recnote_{rid}"}, {"text": "🏷 Tur / kategoriya", "callback_data": f"rectype_{rid}"}],
+        [{"text": "🗑 O‘chirish", "callback_data": f"recdel_{rid}"}],
+        [{"text": "⬅️ Takrorlanuvchi", "callback_data": "recurring"}]
+    ]}
+    return text, kb
+
+
+# ---------- Oxirgi yozuvlar ----------
+def last_tx_view(uid):
+    conn = db()
+    cur = conn.cursor()
+    cur.execute("""
+        SELECT id, type, amount, category, note, created_at, wallet, to_wallet
+        FROM transactions WHERE user_id = ? ORDER BY id DESC LIMIT 10
+    """, (uid,))
+    rows = cur.fetchall()
+    conn.close()
+    text, kb = format_list(rows, uid, with_edit=True)
+    if not rows:
+        text = "<b>Oxirgi yozuvlar</b>\n\nHozircha yo‘q."
+        kb = back_only()
+    else:
+        text = "<b>Oxirgi 10 yozuv</b>\n\n" + text
+    return text, kb
+
+
+def tx_view(uid, tid):
+    conn = db()
+    cur = conn.cursor()
+    cur.execute("""
+        SELECT type, amount, category, note, wallet, to_wallet, created_at
+        FROM transactions WHERE id = ? AND user_id = ?
+    """, (tid, uid))
+    row = cur.fetchone()
+    conn.close()
+    if not row:
+        return None
+    t, amt, cat, note, wallet, to_wallet, dt = row
+    cats = cat_map(uid)
+    tm = datetime.fromisoformat(dt).strftime("%d.%m.%Y %H:%M")
+    if t == "transfer":
+        text = f"💸 <b>O‘tkazma</b>\n\n{amt:,.0f} so‘m\n{esc(wallet)} → {esc(to_wallet)}\nIzoh: {esc(note or '—')}\n<i>{tm}</i>"
+    else:
+        icon = "🔴 Xarajat" if t == "expense" else "🟢 Daromad"
+        text = (
+            f"{icon}\n\n"
+            f"Summa: <b>{amt:,.0f}</b>\n"
+            f"Kategoriya: {esc(cats.get(str(cat), '—'))}\n"
+            f"Hamyon: {esc(wallet)}\n"
+            f"Izoh: {esc(note or '—')}\n"
+            f"<i>{tm}</i>"
+        )
+    kb = {"inline_keyboard": [
+        [{"text": "✏️ Summa", "callback_data": f"txamt_{tid}"}, {"text": "📝 Izoh", "callback_data": f"txnote_{tid}"}],
+        [{"text": "🗑 O‘chirish", "callback_data": f"txdel_{tid}"}],
+        [{"text": "⬅️ Oxirgi yozuvlar", "callback_data": "last_tx"}]
+    ]}
+    return text, kb
 
 
 # ==================== HANDLERS ====================
@@ -436,6 +1112,10 @@ def handle_callback(cb):
         answer_callback(cb["id"], "Xatolik yuz berdi. Qaytadan urinib ko‘ring.", True)
 
 
+def item_id(data):
+    return int(data.split("_", 1)[1])
+
+
 def process_callback(cb):
     cid = cb["id"]
     data = cb.get("data", "")
@@ -448,34 +1128,128 @@ def process_callback(cb):
     uid = cb["from"]["id"]
     ensure_defaults(uid)
 
-    if data == "back_main":
+    if not data.startswith(FLOW_PREFIXES):
         clear_state(uid)
+
+    def show(view):
+        if view:
+            edit_message(chat_id, mid, view[0], view[1])
+
+    def not_found():
+        answer_callback(cid, "Topilmadi", True)
+
+    if data == "back_main":
         edit_message(chat_id, mid, "<b>Bosh menyu</b>", main_menu())
         answer_callback(cid)
         return
 
+    # Yangi yozuv
     if data == "new_entry":
         set_state(uid, "waiting_amount")
         edit_message(chat_id, mid, "<b>Summani kiriting</b>\n\nMasalan: 45000", back_only())
         answer_callback(cid)
         return
 
-    if data == "delete_last":
-        conn = db()
-        cur = conn.cursor()
-        cur.execute("SELECT id, type, amount FROM transactions WHERE user_id = ? ORDER BY id DESC LIMIT 1", (uid,))
-        row = cur.fetchone()
-        if row:
-            cur.execute("DELETE FROM transactions WHERE id = ?", (row[0],))
-            conn.commit()
-            sign = "−" if row[1] == "expense" else "+"
-            edit_message(chat_id, mid, f"✅ Oxirgi yozuv o‘chirildi: {sign}{row[2]:,.0f}", main_menu())
-        else:
-            edit_message(chat_id, mid, "O‘chirish uchun yozuv yo‘q.", main_menu())
-        conn.close()
+    if data == "last_tx":
+        show(last_tx_view(uid))
         answer_callback(cid)
         return
 
+    if data.startswith("txmenu_"):
+        view = tx_view(uid, item_id(data))
+        if not view:
+            not_found()
+            return
+        show(view)
+        answer_callback(cid)
+        return
+
+    if data.startswith("txamt_"):
+        tid = item_id(data)
+        set_state(uid, "tx_edit_amount", {"id": tid})
+        edit_message(chat_id, mid, "Yangi summani yozing:", cancel_kb(f"txmenu_{tid}"))
+        answer_callback(cid)
+        return
+
+    if data.startswith("txnote_"):
+        tid = item_id(data)
+        set_state(uid, "tx_edit_note", {"id": tid})
+        edit_message(chat_id, mid, "Yangi izohni yozing (o‘chirish uchun: -):", cancel_kb(f"txmenu_{tid}"))
+        answer_callback(cid)
+        return
+
+    if data.startswith("txdel_"):
+        tid = item_id(data)
+        edit_message(chat_id, mid, "Bu yozuv o‘chirilsinmi?", confirm_kb(f"txyes_{tid}", f"txmenu_{tid}"))
+        answer_callback(cid)
+        return
+
+    if data.startswith("txyes_"):
+        tid = item_id(data)
+        conn = db()
+        cur = conn.cursor()
+        cur.execute("DELETE FROM transactions WHERE id = ? AND user_id = ?", (tid, uid))
+        conn.commit()
+        conn.close()
+        show(last_tx_view(uid))
+        answer_callback(cid, "O‘chirildi")
+        return
+
+    # Transfer
+    if data == "transfer":
+        set_state(uid, "tr_amount")
+        edit_message(chat_id, mid, "<b>Hamyonlar orasida o‘tkazma</b>\n\nSummani kiriting:", back_only())
+        answer_callback(cid)
+        return
+
+    if data.startswith("trfrom_"):
+        st = get_state(uid)
+        if st["state"] != "tr_from":
+            answer_callback(cid, NO_STATE_MSG, True)
+            return
+        w = get_wallet(uid, item_id(data))
+        if not w:
+            not_found()
+            return
+        st["data"]["from"] = w[1]
+        set_state(uid, "tr_to", st["data"])
+        edit_message(chat_id, mid, "Qaysi hamyonga o‘tkaziladi?", wallet_kb(uid, "trto"))
+        answer_callback(cid)
+        return
+
+    if data.startswith("trto_"):
+        st = get_state(uid)
+        if st["state"] != "tr_to":
+            answer_callback(cid, NO_STATE_MSG, True)
+            return
+        w = get_wallet(uid, item_id(data))
+        if not w:
+            not_found()
+            return
+        if w[1] == st["data"]["from"]:
+            answer_callback(cid, "Bir xil hamyonni tanlab bo‘lmaydi", True)
+            return
+        st["data"]["to"] = w[1]
+        set_state(uid, "tr_note", st["data"])
+        edit_message(chat_id, mid, "Izoh (ixtiyoriy):", note_kb("trnote_skip"))
+        answer_callback(cid)
+        return
+
+    if data == "trnote_skip":
+        st = get_state(uid)
+        if st["state"] != "tr_note":
+            answer_callback(cid, NO_STATE_MSG, True)
+            return
+        save_transaction(uid, {
+            "type": "transfer", "amount": st["data"]["amount"],
+            "wallet": st["data"]["from"], "to_wallet": st["data"]["to"]
+        }, "")
+        clear_state(uid)
+        edit_message(chat_id, mid, "✅ O‘tkazma saqlandi", main_menu())
+        answer_callback(cid)
+        return
+
+    # Type / wallet / cat (yangi yozuv)
     if data.startswith("type_"):
         kind = data.split("_")[1]
         st = get_state(uid)
@@ -493,16 +1267,11 @@ def process_callback(cb):
         if st["state"] != "waiting_wallet":
             answer_callback(cid, NO_STATE_MSG, True)
             return
-        wid = data.split("_", 1)[1]
-        conn = db()
-        cur = conn.cursor()
-        cur.execute("SELECT name FROM wallets WHERE id = ? AND user_id = ?", (wid, uid))
-        row = cur.fetchone()
-        conn.close()
-        if not row:
-            answer_callback(cid, "Hamyon topilmadi", True)
+        wallet = get_wallet(uid, item_id(data))
+        if not wallet:
+            not_found()
             return
-        st["data"]["wallet"] = row[0]
+        st["data"]["wallet"] = wallet[1]
         set_state(uid, "waiting_category", st["data"])
         edit_message(chat_id, mid, "<b>Kategoriyani tanlang</b>", categories_kb(uid, st["data"]["type"]))
         answer_callback(cid)
@@ -531,6 +1300,7 @@ def process_callback(cb):
         answer_callback(cid)
         return
 
+    # Hisobotlar
     if data == "reports":
         edit_message(chat_id, mid, "<b>Hisobotlar</b>", reports_kb())
         answer_callback(cid)
@@ -545,7 +1315,7 @@ def process_callback(cb):
         elif data == "rep_yesterday":
             y = now - timedelta(days=1)
             start = y.replace(hour=0, minute=0, second=0, microsecond=0)
-            end = y.replace(hour=23, minute=59, second=59)
+            end = y.replace(hour=23, minute=59, second=59, microsecond=999999)
             title = "Kecha"
         elif data == "rep_week":
             start = (now - timedelta(days=now.weekday())).replace(hour=0, minute=0, second=0, microsecond=0)
@@ -556,7 +1326,8 @@ def process_callback(cb):
             end = now
             title = "Bu oy"
         rows = get_period_data(uid, start, end)
-        edit_message(chat_id, mid, f"<b>{title}</b>\n\n" + format_list(rows, uid), back_only())
+        text, _ = format_list(rows, uid)
+        edit_message(chat_id, mid, f"<b>{title}</b>\n\n" + text, back_only())
         answer_callback(cid)
         return
 
@@ -572,140 +1343,406 @@ def process_callback(cb):
         """, (uid, start.isoformat()))
         rows = cur.fetchall()
         conn.close()
-        cats = {str(c[0]): f"{c[1]} {c[2]}" for c in get_categories(uid, "expense")}
-        chart_data = [(cats.get(str(c_id), "—"), amt) for c_id, amt in rows]
+        cats = cat_map(uid)
+        chart_data = [(cats.get(str(c_id), "—"), amt) for c_id, amt in rows if c_id]
         edit_message(chat_id, mid, make_pie_text(chart_data), back_only())
         answer_callback(cid)
         return
 
+    # Balans
     if data == "balance":
-        inc, exp = get_month_totals(uid)
-        text = (
-            f"<b>Balans · Bu oy</b>\n\n"
-            f"Daromad     {inc:,.0f}\n"
-            f"Xarajat     {exp:,.0f}\n"
-            f"━━━━━━━━━━━━━━\n"
-            f"Sof balans  <b>{inc - exp:,.0f}</b> so‘m"
-        )
-        edit_message(chat_id, mid, text, back_only())
+        show(balance_view(uid))
         answer_callback(cid)
         return
 
+    if data in ("baldays_14", "baldays_30"):
+        show(daily_balance_view(uid, item_id(data)))
+        answer_callback(cid)
+        return
+
+    if data == "baldate":
+        set_state(uid, "waiting_balance_date")
+        edit_message(chat_id, mid, "<b>Sana bo‘yicha balans</b>\n\nSanani yozing:\nMasalan: 15.11.2026", cancel_kb("balance"))
+        answer_callback(cid)
+        return
+
+    # Byudjet
     if data == "budget":
+        show(budget_view(uid))
+        answer_callback(cid)
+        return
+
+    if data in ("bud_month", "bud_week", "bud_day"):
+        show(budget_kind_view(uid, data.split("_")[1]))
+        answer_callback(cid)
+        return
+
+    if data == "budhist":
+        show(budget_history_view(uid))
+        answer_callback(cid)
+        return
+
+    if data == "cbudgets":
+        show(category_budgets_view(uid))
+        answer_callback(cid)
+        return
+
+    if data.startswith("cbud_"):
+        view = category_budget_view(uid, item_id(data))
+        if not view:
+            not_found()
+            return
+        show(view)
+        answer_callback(cid)
+        return
+
+    if data.startswith("cbudset_"):
+        cid_val = item_id(data)
+        set_state(uid, "waiting_cbudget", {"cid": cid_val})
+        edit_message(chat_id, mid, "Shu kategoriya uchun oylik limitni yozing:", cancel_kb(f"cbud_{cid_val}"))
+        answer_callback(cid)
+        return
+
+    if data.startswith("cbuddel_"):
+        cid_val = item_id(data)
         conn = db()
         cur = conn.cursor()
-        cur.execute("SELECT monthly_limit FROM budgets WHERE user_id = ?", (uid,))
-        row = cur.fetchone()
-        limit = row[0] if row else 0
+        cur.execute("DELETE FROM category_budgets WHERE user_id = ? AND category_id = ? AND period = ?",
+                    (uid, cid_val, month_key()))
+        conn.commit()
         conn.close()
-        if limit == 0:
-            text = "<b>Byudjet</b>\n\nHali belgilanmagan."
-            kb = {"inline_keyboard": [
-                [{"text": "Belgilash", "callback_data": "set_budget"}],
-                [{"text": "⬅️ Orqaga", "callback_data": "back_main"}]
-            ]}
-        else:
-            _, exp = get_month_totals(uid)
-            left = limit - exp
-            pct = min(exp / limit * 100, 100)
-            bar = "█" * int(pct // 5) + "░" * (20 - int(pct // 5))
-            text = (
-                f"<b>Byudjet</b>\n\n"
-                f"Limit       {limit:,.0f}\n"
-                f"Sarflangan  {exp:,.0f}\n"
-                f"<code>{bar}</code> {pct:.0f}%\n\n"
-                f"Qolgan      <b>{left:,.0f}</b>"
-            )
-            kb = {"inline_keyboard": [
-                [{"text": "O‘zgartirish", "callback_data": "set_budget"}],
-                [{"text": "⬅️ Orqaga", "callback_data": "back_main"}]
-            ]}
-        edit_message(chat_id, mid, text, kb)
+        show(category_budget_view(uid, cid_val))
+        answer_callback(cid, "O‘chirildi")
+        return
+
+    if data == "budcopy":
+        prev = previous_month_budget(uid)
+        if prev > 0:
+            set_budget(uid, "month", prev)
+        show(budget_kind_view(uid, "month"))
         answer_callback(cid)
         return
 
-    if data == "set_budget":
-        set_state(uid, "waiting_budget")
-        edit_message(chat_id, mid, "<b>Oylik byudjet</b>\n\nSummani kiriting:", back_only())
+    if data.startswith("budset_"):
+        kind = data.split("_")[1]
+        if kind not in KIND_NAMES:
+            not_found()
+            return
+        set_state(uid, "waiting_budget", {"kind": kind})
+        edit_message(chat_id, mid, f"<b>{KIND_NAMES[kind]} byudjet</b>\n\nSummani kiriting:", cancel_kb(f"bud_{kind}"))
         answer_callback(cid)
         return
 
+    if data.startswith("buddel_"):
+        kind = data.split("_")[1]
+        if kind not in KIND_NAMES:
+            not_found()
+            return
+        edit_message(chat_id, mid, f"{KIND_NAMES[kind]} byudjet o‘chirilsinmi?", confirm_kb(f"budyes_{kind}", f"bud_{kind}"))
+        answer_callback(cid)
+        return
+
+    if data.startswith("budyes_"):
+        kind = data.split("_")[1]
+        if kind not in KIND_NAMES:
+            not_found()
+            return
+        delete_budget(uid, kind)
+        show(budget_kind_view(uid, kind))
+        answer_callback(cid, "O‘chirildi")
+        return
+
+    # Maqsadlar
     if data == "goals":
-        conn = db()
-        cur = conn.cursor()
-        cur.execute("SELECT id, name, target, current FROM goals WHERE user_id = ?", (uid,))
-        rows = cur.fetchall()
-        conn.close()
-        if not rows:
-            text = "<b>Maqsadlar</b>\n\nHali maqsad yo‘q."
-        else:
-            lines = ["<b>Maqsadlar</b>\n"]
-            for gid, name, target, current in rows:
-                pct = min(current / target * 100, 100) if target > 0 else 0
-                lines.append(f"🏆 {esc(name)}\n{current:,.0f} / {target:,.0f} ({pct:.0f}%)")
-            text = "\n\n".join(lines)
-        kb = {"inline_keyboard": [
-            [{"text": "➕ Yangi maqsad", "callback_data": "add_goal"}],
-            [{"text": "⬅️ Orqaga", "callback_data": "back_main"}]
-        ]}
-        edit_message(chat_id, mid, text, kb)
+        show(goals_view(uid))
         answer_callback(cid)
         return
 
     if data == "add_goal":
         set_state(uid, "waiting_goal_name")
-        edit_message(chat_id, mid, "Maqsad nomini yozing:\n\nMasalan: Telefon", back_only())
+        edit_message(chat_id, mid, "Maqsad nomini yozing:\n\nMasalan: Telefon", cancel_kb("goals"))
         answer_callback(cid)
         return
 
+    if data.startswith("goalmenu_"):
+        view = goal_view(uid, item_id(data))
+        if not view:
+            not_found()
+            return
+        show(view)
+        answer_callback(cid)
+        return
+
+    if data.startswith(("goaladd_", "goalsub_", "goalrn_", "goaltg_")):
+        gid = item_id(data)
+        row = get_goal(uid, gid)
+        if not row:
+            not_found()
+            return
+        action = data.split("_")[0]
+        prompts = {
+            "goaladd": ("goal_add", "Qancha pul qo‘shasiz?"),
+            "goalsub": ("goal_sub", f"Qancha pul olasiz? (yig‘ilgan: {row[3]:,.0f})"),
+            "goalrn": ("goal_rename", "Yangi nomni yozing:"),
+            "goaltg": ("goal_retarget", "Yangi maqsad summasini yozing:"),
+        }
+        state, prompt = prompts[action]
+        set_state(uid, state, {"id": gid})
+        edit_message(chat_id, mid, f"🏆 <b>{esc(row[1])}</b>\n\n{prompt}", cancel_kb(f"goalmenu_{gid}"))
+        answer_callback(cid)
+        return
+
+    if data.startswith("goaldel_"):
+        gid = item_id(data)
+        row = get_goal(uid, gid)
+        if not row:
+            not_found()
+            return
+        edit_message(chat_id, mid, f"«{esc(row[1])}» maqsadi o‘chirilsinmi?", confirm_kb(f"goalyes_{gid}", f"goalmenu_{gid}"))
+        answer_callback(cid)
+        return
+
+    if data.startswith("goalyes_"):
+        conn = db()
+        cur = conn.cursor()
+        cur.execute("DELETE FROM goals WHERE id = ? AND user_id = ?", (item_id(data), uid))
+        conn.commit()
+        conn.close()
+        show(goals_view(uid))
+        answer_callback(cid, "O‘chirildi")
+        return
+
+    # Hamyonlar
     if data == "wallets":
-        wallets = get_wallets(uid)
-        text = "<b>Hamyonlar</b>\n\n" + "\n".join(f"• {esc(name)}" for _, name in wallets)
-        kb = {"inline_keyboard": [
-            [{"text": "➕ Yangi hamyon", "callback_data": "add_wallet"}],
-            [{"text": "⬅️ Orqaga", "callback_data": "back_main"}]
-        ]}
-        edit_message(chat_id, mid, text, kb)
+        show(wallets_view(uid))
         answer_callback(cid)
         return
 
     if data == "add_wallet":
         set_state(uid, "waiting_wallet_name")
-        edit_message(chat_id, mid, "Yangi hamyon nomini yozing:\n\nMasalan: Karta yoki Naqd", back_only())
+        edit_message(chat_id, mid, "Yangi hamyon nomini yozing:", cancel_kb("wallets"))
         answer_callback(cid)
         return
 
-    if data == "recurring":
+    if data.startswith("walmenu_"):
+        view = wallet_view(uid, item_id(data))
+        if not view:
+            not_found()
+            return
+        show(view)
+        answer_callback(cid)
+        return
+
+    if data.startswith("walren_"):
+        wid = item_id(data)
+        row = get_wallet(uid, wid)
+        if not row:
+            not_found()
+            return
+        set_state(uid, "wallet_rename", {"id": wid})
+        edit_message(chat_id, mid, f"💼 <b>{esc(row[1])}</b>\n\nYangi nomni yozing:", cancel_kb(f"walmenu_{wid}"))
+        answer_callback(cid)
+        return
+
+    if data.startswith("waldel_"):
+        wid = item_id(data)
+        row = get_wallet(uid, wid)
+        if not row:
+            not_found()
+            return
+        if len(get_wallets(uid)) <= 1:
+            answer_callback(cid, "Oxirgi hamyonni o‘chirib bo‘lmaydi", True)
+            return
+        edit_message(chat_id, mid, f"«{esc(row[1])}» hamyoni o‘chirilsinmi?", confirm_kb(f"walyes_{wid}", f"walmenu_{wid}"))
+        answer_callback(cid)
+        return
+
+    if data.startswith("walyes_"):
+        if len(get_wallets(uid)) <= 1:
+            answer_callback(cid, "Oxirgi hamyonni o‘chirib bo‘lmaydi", True)
+            return
         conn = db()
         cur = conn.cursor()
-        cur.execute("SELECT id, type, amount, note, day_of_month FROM recurring WHERE user_id = ?", (uid,))
-        rows = cur.fetchall()
+        cur.execute("DELETE FROM wallets WHERE id = ? AND user_id = ?", (item_id(data), uid))
+        conn.commit()
         conn.close()
-        if not rows:
-            text = "<b>Takrorlanuvchi to‘lovlar</b>\n\nHali yo‘q."
-        else:
-            lines = ["<b>Takrorlanuvchi</b>\n"]
-            for rid, t, amt, note, day in rows:
-                sign = "−" if t == "expense" else "+"
-                lines.append(f"{sign}{amt:,.0f} · {esc(note or '—')} (har oyning {day}-kunida)")
-            text = "\n".join(lines)
+        show(wallets_view(uid))
+        answer_callback(cid, "O‘chirildi")
+        return
+
+    # Qarzlar
+    if data == "debts":
+        show(debts_view(uid))
+        answer_callback(cid)
+        return
+
+    if data == "add_debt":
+        set_state(uid, "debt_type")
         kb = {"inline_keyboard": [
-            [{"text": "➕ Qo‘shish", "callback_data": "add_recurring"}],
-            [{"text": "⬅️ Orqaga", "callback_data": "back_main"}]
+            [{"text": "📤 Men berganman", "callback_data": "debttype_lent"}],
+            [{"text": "📥 Men olganman", "callback_data": "debttype_borrowed"}],
+            [{"text": "❌ Bekor", "callback_data": "debts"}]
         ]}
-        edit_message(chat_id, mid, text, kb)
+        edit_message(chat_id, mid, "<b>Yangi qarz</b>\n\nBu qanday qarz?", kb)
+        answer_callback(cid)
+        return
+
+    if data.startswith("debttype_"):
+        typ = data.split("_")[1]
+        set_state(uid, "debt_person", {"type": typ})
+        edit_message(chat_id, mid, "Kimning nomi?", cancel_kb("debts"))
+        answer_callback(cid)
+        return
+
+    if data.startswith("debtmenu_"):
+        view = debt_view(uid, item_id(data))
+        if not view:
+            not_found()
+            return
+        show(view)
+        answer_callback(cid)
+        return
+
+    if data.startswith("debtpay_"):
+        did = item_id(data)
+        set_state(uid, "debt_pay", {"id": did})
+        edit_message(chat_id, mid, "Qancha to‘lov qo‘shasiz?", cancel_kb(f"debtmenu_{did}"))
+        answer_callback(cid)
+        return
+
+    if data.startswith("debtdel_"):
+        did = item_id(data)
+        edit_message(chat_id, mid, "Bu qarz o‘chirilsinmi?", confirm_kb(f"debtyes_{did}", f"debtmenu_{did}"))
+        answer_callback(cid)
+        return
+
+    if data.startswith("debtyes_"):
+        conn = db()
+        cur = conn.cursor()
+        cur.execute("DELETE FROM debts WHERE id = ? AND user_id = ?", (item_id(data), uid))
+        conn.commit()
+        conn.close()
+        show(debts_view(uid))
+        answer_callback(cid, "O‘chirildi")
+        return
+
+    # Takrorlanuvchi (qisqartirilgan, asosiy oqim saqlangan)
+    if data == "recurring":
+        show(recurring_view(uid))
         answer_callback(cid)
         return
 
     if data == "add_recurring":
-        set_state(uid, "waiting_rec_amount")
-        edit_message(chat_id, mid, "Takrorlanuvchi summani kiriting:", back_only())
+        set_state(uid, "rec_type", {})
+        edit_message(chat_id, mid, "<b>Takrorlanuvchi to‘lov</b>\n\nBu nima?", type_kb("rtype"))
         answer_callback(cid)
         return
 
+    if data.startswith("rtype_"):
+        kind = data.split("_")[1]
+        st = get_state(uid)
+        if st["state"] != "rec_type":
+            answer_callback(cid, NO_STATE_MSG, True)
+            return
+        st["data"]["type"] = kind
+        set_state(uid, "rec_amount", st["data"])
+        edit_message(chat_id, mid, "<b>Summani kiriting</b>", back_only())
+        answer_callback(cid)
+        return
+
+    if data.startswith("rcat_"):
+        st = get_state(uid)
+        if st["state"] != "rec_cat":
+            answer_callback(cid, NO_STATE_MSG, True)
+            return
+        st["data"]["category"] = data.split("_")[1]
+        set_state(uid, "rec_wallet", st["data"])
+        edit_message(chat_id, mid, "<b>Hamyonni tanlang</b>", wallet_kb(uid, "rwallet"))
+        answer_callback(cid)
+        return
+
+    if data.startswith("rwallet_"):
+        st = get_state(uid)
+        if st["state"] != "rec_wallet":
+            answer_callback(cid, NO_STATE_MSG, True)
+            return
+        wallet = get_wallet(uid, item_id(data))
+        if not wallet:
+            not_found()
+            return
+        st["data"]["wallet"] = wallet[1]
+        set_state(uid, "rec_day", st["data"])
+        edit_message(chat_id, mid, "Har oyning nechanchi kunida? (1-28)", back_only())
+        answer_callback(cid)
+        return
+
+    if data == "rnote_skip":
+        st = get_state(uid)
+        if st["state"] != "rec_note":
+            answer_callback(cid, NO_STATE_MSG, True)
+            return
+        save_recurring(uid, st["data"], "")
+        clear_state(uid)
+        show(recurring_view(uid))
+        answer_callback(cid)
+        return
+
+    if data.startswith("recmenu_"):
+        view = rec_view(uid, item_id(data))
+        if not view:
+            not_found()
+            return
+        show(view)
+        answer_callback(cid)
+        return
+
+    if data.startswith(("recamt_", "recday_", "recnote_")):
+        rid = item_id(data)
+        if not get_recurring(uid, rid):
+            not_found()
+            return
+        action = data.split("_")[0]
+        prompts = {
+            "recamt": ("rec_edit_amount", "Yangi summani yozing:"),
+            "recday": ("rec_edit_day", "Har oyning nechanchi kuni? (1-28)"),
+            "recnote": ("rec_edit_note", "Yangi izohni yozing (o‘chirish: -)"),
+        }
+        state, prompt = prompts[action]
+        set_state(uid, state, {"id": rid})
+        edit_message(chat_id, mid, prompt, cancel_kb(f"recmenu_{rid}"))
+        answer_callback(cid)
+        return
+
+    if data.startswith("rectype_"):
+        rid = item_id(data)
+        if not get_recurring(uid, rid):
+            not_found()
+            return
+        set_state(uid, "rec_type", {"edit_id": rid})
+        edit_message(chat_id, mid, "<b>Yangi turini tanlang</b>", type_kb("rtype"))
+        answer_callback(cid)
+        return
+
+    if data.startswith("recdel_"):
+        rid = item_id(data)
+        edit_message(chat_id, mid, "Bu takrorlanuvchi o‘chirilsinmi?", confirm_kb(f"recyes_{rid}", f"recmenu_{rid}"))
+        answer_callback(cid)
+        return
+
+    if data.startswith("recyes_"):
+        conn = db()
+        cur = conn.cursor()
+        cur.execute("DELETE FROM recurring WHERE id = ? AND user_id = ?", (item_id(data), uid))
+        conn.commit()
+        conn.close()
+        show(recurring_view(uid))
+        answer_callback(cid, "O‘chirildi")
+        return
+
+    # Qidiruv / Eksport / Sozlamalar / Kategoriyalar (asosiy saqlangan)
     if data == "search":
         set_state(uid, "waiting_search")
-        edit_message(chat_id, mid, "Qidirish uchun so‘z yoki summa yozing:\n\nMasalan: restoran yoki 50000", back_only())
+        edit_message(chat_id, mid, "Qidirish uchun so‘z yoki summa yozing:", back_only())
         answer_callback(cid)
         return
 
@@ -718,14 +1755,14 @@ def process_callback(cb):
             return
         output = io.StringIO()
         writer = csv.writer(output)
-        writer.writerow(["Sana", "Tur", "Summa", "Kategoriya", "Izoh", "Hamyon"])
-        cats = {str(c[0]): f"{c[1]} {c[2]}" for c in get_categories(uid, "expense") + get_categories(uid, "income")}
-        for t, amt, cat, note, dt, wallet in rows:
+        writer.writerow(["Sana", "Tur", "Summa", "Kategoriya", "Izoh", "Hamyon", "Qayerga"])
+        cats = cat_map(uid)
+        for tid, t, amt, cat, note, dt, wallet, to_wallet in rows:
             ds = datetime.fromisoformat(dt).strftime("%Y-%m-%d %H:%M")
-            tur = "Xarajat" if t == "expense" else "Daromad"
-            writer.writerow([ds, tur, amt, cats.get(str(cat), cat), note or "", wallet])
+            tur = {"expense": "Xarajat", "income": "Daromad", "transfer": "O‘tkazma"}.get(t, t)
+            writer.writerow([ds, tur, amt, cats.get(str(cat), cat or ""), note or "", wallet or "", to_wallet or ""])
         csv_text = output.getvalue()
-        send_message(chat_id, f"<b>Eksport (CSV)</b>\n\n<pre>{esc(csv_text[:3500])}</pre>\n\nNusxa oling va .csv fayl sifatida saqlang.")
+        send_message(chat_id, f"<b>Eksport (CSV)</b>\n\n<pre>{esc(csv_text[:3500])}</pre>")
         answer_callback(cid)
         return
 
@@ -751,7 +1788,6 @@ def process_callback(cb):
         answer_callback(cid)
         return
 
-    # ---------- Kategoriyalar ----------
     if data == "manage_cats":
         kb = {"inline_keyboard": [
             [{"text": "🔴 Xarajat kategoriyalari", "callback_data": "cats_expense"}],
@@ -783,7 +1819,7 @@ def process_callback(cb):
         row = cur.fetchone()
         conn.close()
         if not row:
-            answer_callback(cid, "Topilmadi", True)
+            not_found()
             return
         emoji, name, kind = row
         kb = {"inline_keyboard": [
@@ -798,14 +1834,22 @@ def process_callback(cb):
     if data.startswith("add_cat_"):
         kind = data.split("_")[2]
         set_state(uid, "adding_cat", {"type": kind})
-        edit_message(chat_id, mid, "Yangi kategoriya nomini yozing:\n\nMasalan: 🍔 Restoran", back_only())
+        kb = {"inline_keyboard": [[{"text": "❌ Bekor qilish", "callback_data": f"cats_{kind}"}]]}
+        edit_message(chat_id, mid, "Yangi kategoriya nomini yozing:\n\nMasalan: 🍔 Restoran", kb)
         answer_callback(cid)
         return
 
     if data.startswith("edit_cat_"):
         cat_id = data.split("_")[2]
-        set_state(uid, "editing_cat", {"id": cat_id})
-        edit_message(chat_id, mid, "Yangi nomni yozing:\n\nMasalan: 🍔 Ovqat", back_only())
+        conn = db()
+        cur = conn.cursor()
+        cur.execute("SELECT type FROM categories WHERE id = ? AND user_id = ?", (cat_id, uid))
+        row = cur.fetchone()
+        conn.close()
+        kind = row[0] if row else "expense"
+        set_state(uid, "editing_cat", {"id": cat_id, "type": kind})
+        kb = {"inline_keyboard": [[{"text": "❌ Bekor qilish", "callback_data": f"cats_{kind}"}]]}
+        edit_message(chat_id, mid, "Yangi nomni yozing:", kb)
         answer_callback(cid)
         return
 
@@ -819,7 +1863,15 @@ def process_callback(cb):
         cur.execute("DELETE FROM categories WHERE id = ? AND user_id = ?", (cat_id, uid))
         conn.commit()
         conn.close()
-        edit_message(chat_id, mid, "✅ O‘chirildi.", {"inline_keyboard": [[{"text": "⬅️ Orqaga", "callback_data": f"cats_{kind}"}]]})
+        # To'g'ridan-to'g'ri ro'yxatga qaytarish
+        title = "Xarajat kategoriyalari" if kind == "expense" else "Daromad kategoriyalari"
+        cats = get_categories(uid, kind)
+        buttons = []
+        for cid_, emoji, name in cats:
+            buttons.append([{"text": f"{emoji} {name}", "callback_data": f"catmenu_{cid_}"}])
+        buttons.append([{"text": "➕ Yangi qo‘shish", "callback_data": f"add_cat_{kind}"}])
+        buttons.append([{"text": "⬅️ Orqaga", "callback_data": "manage_cats"}])
+        edit_message(chat_id, mid, f"✅ O‘chirildi.\n\n<b>{title}</b>", {"inline_keyboard": buttons})
         answer_callback(cid)
         return
 
@@ -827,11 +1879,29 @@ def process_callback(cb):
 
 
 def split_emoji_name(text):
-    """'🍔 Restoran' -> ('🍔', 'Restoran'); emoji bo'lmasa ('📦', text)."""
     parts = text.split(maxsplit=1)
     if len(parts) == 2 and len(parts[0]) <= 2:
         return parts[0], parts[1]
     return "📦", text
+
+
+def save_recurring(uid, data, note):
+    conn = db()
+    cur = conn.cursor()
+    cur.execute(
+        """INSERT INTO recurring (user_id, type, amount, category, note, wallet, day_of_month)
+           VALUES (?, ?, ?, ?, ?, ?, ?)""",
+        (uid, data["type"], data["amount"], data["category"], note, data["wallet"], data["day"])
+    )
+    conn.commit()
+    conn.close()
+
+
+def parse_day(text):
+    day = int(text.strip())
+    if not 1 <= day <= 28:
+        raise ValueError("kun 1-28")
+    return day
 
 
 def handle_message(message):
@@ -848,6 +1918,11 @@ def handle_message(message):
     st = get_state(uid)
     state = st["state"]
 
+    def reply(view, prefix=""):
+        if view:
+            send_message(chat_id, prefix + view[0], view[1])
+
+    # Yangi yozuv
     if state == "waiting_amount":
         try:
             amount = parse_amount(text)
@@ -865,24 +1940,74 @@ def handle_message(message):
         clear_state(uid)
         return
 
+    # Transfer
+    if state == "tr_amount":
+        try:
+            amount = parse_amount(text)
+        except ValueError:
+            send_message(chat_id, "Noto‘g‘ri summa.")
+            return
+        set_state(uid, "tr_from", {"amount": amount})
+        send_message(chat_id, "Qaysi hamyondan o‘tkaziladi?", wallet_kb(uid, "trfrom"))
+        return
+
+    if state == "tr_note":
+        note = "" if text == "-" else text[:100]
+        save_transaction(uid, {
+            "type": "transfer", "amount": st["data"]["amount"],
+            "wallet": st["data"]["from"], "to_wallet": st["data"]["to"]
+        }, note)
+        clear_state(uid)
+        send_message(chat_id, "✅ O‘tkazma saqlandi", main_menu())
+        return
+
+    # Byudjet
     if state == "waiting_budget":
+        kind = st["data"].get("kind", "month")
         try:
             limit = parse_amount(text)
         except ValueError:
             send_message(chat_id, "Noto‘g‘ri summa.")
             return
+        set_budget(uid, kind, limit)
+        clear_state(uid)
+        reply(budget_kind_view(uid, kind), f"✅ {KIND_NAMES[kind]} byudjet belgilandi.\n\n")
+        return
+
+    if state == "waiting_cbudget":
+        try:
+            limit = parse_amount(text)
+        except ValueError:
+            send_message(chat_id, "Noto‘g‘ri summa.")
+            return
+        cid_val = st["data"]["cid"]
         conn = db()
         cur = conn.cursor()
         cur.execute(
-            "INSERT INTO budgets (user_id, monthly_limit) VALUES (?, ?) ON CONFLICT(user_id) DO UPDATE SET monthly_limit = ?",
-            (uid, limit, limit)
+            "INSERT INTO category_budgets (user_id, category_id, period, amount) VALUES (?, ?, ?, ?) "
+            "ON CONFLICT(user_id, category_id, period) DO UPDATE SET amount = excluded.amount",
+            (uid, cid_val, month_key(), limit)
         )
         conn.commit()
         conn.close()
-        send_message(chat_id, f"Byudjet {limit:,.0f} so‘m belgilandi.", main_menu())
         clear_state(uid)
+        reply(category_budget_view(uid, cid_val), "✅ Limit belgilandi.\n\n")
         return
 
+    # Balans sana
+    if state == "waiting_balance_date":
+        d = parse_date(text)
+        if not d:
+            send_message(chat_id, "Sana noto‘g‘ri. Masalan: 15.11.2026")
+            return
+        if d > today_date():
+            send_message(chat_id, "Kelajak sanasini kiritib bo‘lmaydi.")
+            return
+        clear_state(uid)
+        reply(balance_on_date_view(uid, d))
+        return
+
+    # Maqsadlar
     if state == "waiting_goal_name":
         set_state(uid, "waiting_goal_target", {"name": text[:100]})
         send_message(chat_id, "Maqsad summasini kiriting:")
@@ -899,68 +2024,274 @@ def handle_message(message):
         cur.execute("INSERT INTO goals (user_id, name, target) VALUES (?, ?, ?)", (uid, st["data"]["name"], target))
         conn.commit()
         conn.close()
-        send_message(chat_id, f"✅ Maqsad qo‘shildi: {esc(st['data']['name'])} — {target:,.0f}", main_menu())
         clear_state(uid)
+        reply(goals_view(uid), f"✅ Maqsad qo‘shildi: {esc(st['data']['name'])} — {target:,.0f}\n\n")
         return
 
-    if state == "waiting_wallet_name":
-        wname = text[:30]
-        conn = db()
-        cur = conn.cursor()
-        try:
-            cur.execute("INSERT INTO wallets (user_id, name) VALUES (?, ?)", (uid, wname))
-            conn.commit()
-            send_message(chat_id, f"✅ Hamyon qo‘shildi: {esc(wname)}", main_menu())
-        except sqlite3.IntegrityError:
-            send_message(chat_id, "Bu nom allaqachon bor.")
-        conn.close()
-        clear_state(uid)
-        return
-
-    if state == "waiting_rec_amount":
+    if state in ("goal_add", "goal_sub"):
+        gid = st["data"]["id"]
+        row = get_goal(uid, gid)
+        if not row:
+            clear_state(uid)
+            send_message(chat_id, "Maqsad topilmadi.", main_menu())
+            return
         try:
             amount = parse_amount(text)
         except ValueError:
             send_message(chat_id, "Noto‘g‘ri summa.")
             return
-        set_state(uid, "waiting_rec_day", {"amount": amount})
-        send_message(chat_id, "Har oyning nechanchi kunida qo‘shilsin? (1-28)")
+        current = row[3]
+        if state == "goal_sub" and amount > current:
+            send_message(chat_id, f"Yig‘ilgan summadan ({current:,.0f}) ko‘p olib bo‘lmaydi.")
+            return
+        new_current = current + amount if state == "goal_add" else current - amount
+        notified = row[4] if len(row) > 4 else 0
+        conn = db()
+        cur = conn.cursor()
+        cur.execute("UPDATE goals SET current = ? WHERE id = ? AND user_id = ?", (new_current, gid, uid))
+        if state == "goal_add" and new_current >= row[2] and not notified:
+            cur.execute("UPDATE goals SET notified = 1 WHERE id = ?", (gid,))
+            send_message(chat_id, f"🎉 Tabriklaymiz! «{esc(row[1])}» maqsadiga erishdingiz!")
+        conn.commit()
+        conn.close()
+        clear_state(uid)
+        sign = "+" if state == "goal_add" else "−"
+        reply(goal_view(uid, gid), f"✅ {sign}{amount:,.0f} so‘m\n\n")
         return
 
-    if state == "waiting_rec_day":
+    if state == "goal_rename":
+        gid = st["data"]["id"]
+        conn = db()
+        cur = conn.cursor()
+        cur.execute("UPDATE goals SET name = ? WHERE id = ? AND user_id = ?", (text[:100], gid, uid))
+        conn.commit()
+        conn.close()
+        clear_state(uid)
+        view = goal_view(uid, gid)
+        if view:
+            reply(view, "✅ Nom o‘zgartirildi.\n\n")
+        return
+
+    if state == "goal_retarget":
+        gid = st["data"]["id"]
         try:
-            day = int(text)
-            if not 1 <= day <= 28:
-                raise ValueError
+            target = parse_amount(text)
         except ValueError:
-            send_message(chat_id, "1 dan 28 gacha raqam kiriting.")
+            send_message(chat_id, "Noto‘g‘ri summa.")
             return
         conn = db()
         cur = conn.cursor()
+        cur.execute("UPDATE goals SET target = ?, notified = 0 WHERE id = ? AND user_id = ?", (target, gid, uid))
+        conn.commit()
+        conn.close()
+        clear_state(uid)
+        view = goal_view(uid, gid)
+        if view:
+            reply(view, "✅ Maqsad summasi o‘zgartirildi.\n\n")
+        return
+
+    # Hamyon
+    if state == "waiting_wallet_name":
+        wname = text[:30]
+        if not wname:
+            send_message(chat_id, "Nom yozing.")
+            return
+        conn = db()
+        cur = conn.cursor()
+        try:
+            cur.execute("INSERT INTO wallets (user_id, name) VALUES (?, ?)", (uid, wname))
+            conn.commit()
+        except sqlite3.IntegrityError:
+            conn.close()
+            send_message(chat_id, "Bu nom allaqachon bor.")
+            return
+        conn.close()
+        clear_state(uid)
+        reply(wallets_view(uid), f"✅ Hamyon qo‘shildi: {esc(wname)}\n\n")
+        return
+
+    if state == "wallet_rename":
+        wid = st["data"]["id"]
+        wname = text[:30]
+        row = get_wallet(uid, wid)
+        if not row or not wname:
+            send_message(chat_id, "Nom yozing.")
+            return
+        old = row[1]
+        conn = db()
+        cur = conn.cursor()
+        try:
+            cur.execute("UPDATE wallets SET name = ? WHERE id = ? AND user_id = ?", (wname, wid, uid))
+        except sqlite3.IntegrityError:
+            conn.close()
+            send_message(chat_id, "Bu nom allaqachon bor.")
+            return
+        cur.execute("UPDATE transactions SET wallet = ? WHERE user_id = ? AND wallet = ?", (wname, uid, old))
+        cur.execute("UPDATE transactions SET to_wallet = ? WHERE user_id = ? AND to_wallet = ?", (wname, uid, old))
+        cur.execute("UPDATE recurring SET wallet = ? WHERE user_id = ? AND wallet = ?", (wname, uid, old))
+        conn.commit()
+        conn.close()
+        clear_state(uid)
+        view = wallet_view(uid, wid)
+        if view:
+            reply(view, "✅ Nom o‘zgartirildi.\n\n")
+        return
+
+    # Qarz
+    if state == "debt_person":
+        set_state(uid, "debt_amount", {"type": st["data"]["type"], "person": text[:50]})
+        send_message(chat_id, "Summani yozing:")
+        return
+
+    if state == "debt_amount":
+        try:
+            amount = parse_amount(text)
+        except ValueError:
+            send_message(chat_id, "Noto‘g‘ri summa.")
+            return
+        set_state(uid, "debt_note", {"type": st["data"]["type"], "person": st["data"]["person"], "amount": amount})
+        send_message(chat_id, "Izoh (ixtiyoriy, o‘tkazib yuborish uchun: -):")
+        return
+
+    if state == "debt_note":
+        note = "" if text == "-" else text[:100]
+        conn = db()
+        cur = conn.cursor()
         cur.execute(
-            """INSERT INTO recurring (user_id, type, amount, note, wallet, day_of_month)
-               VALUES (?, 'expense', ?, ?, 'Asosiy', ?)""",
-            (uid, st["data"]["amount"], "Takrorlanuvchi", day)
+            "INSERT INTO debts (user_id, person, amount, type, note, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+            (uid, st["data"]["person"], st["data"]["amount"], st["data"]["type"], note, datetime.now(TZ).isoformat())
         )
         conn.commit()
         conn.close()
-        send_message(chat_id, f"✅ Har oyning {day}-kunida {st['data']['amount']:,.0f} so‘m qo‘shiladi.", main_menu())
         clear_state(uid)
+        reply(debts_view(uid), "✅ Qarz qo‘shildi.\n\n")
         return
 
+    if state == "debt_pay":
+        did = st["data"]["id"]
+        try:
+            amount = parse_amount(text)
+        except ValueError:
+            send_message(chat_id, "Noto‘g‘ri summa.")
+            return
+        conn = db()
+        cur = conn.cursor()
+        cur.execute("SELECT amount, paid FROM debts WHERE id = ? AND user_id = ?", (did, uid))
+        row = cur.fetchone()
+        if not row:
+            conn.close()
+            clear_state(uid)
+            return
+        new_paid = min(row[0], row[1] + amount)
+        cur.execute("UPDATE debts SET paid = ? WHERE id = ?", (new_paid, did))
+        conn.commit()
+        conn.close()
+        clear_state(uid)
+        reply(debt_view(uid, did), f"✅ +{amount:,.0f} to‘lov qo‘shildi.\n\n")
+        return
+
+    # Takrorlanuvchi
+    if state == "rec_amount":
+        try:
+            amount = parse_amount(text)
+        except ValueError:
+            send_message(chat_id, "Noto‘g‘ri summa.")
+            return
+        st["data"]["amount"] = amount
+        set_state(uid, "rec_cat", st["data"])
+        send_message(chat_id, "<b>Kategoriyani tanlang</b>", categories_kb(uid, st["data"]["type"], "rcat"))
+        return
+
+    if state == "rec_day":
+        try:
+            day = parse_day(text)
+        except ValueError:
+            send_message(chat_id, "1 dan 28 gacha raqam kiriting.")
+            return
+        st["data"]["day"] = day
+        set_state(uid, "rec_note", st["data"])
+        send_message(chat_id, "<b>Izoh</b>", note_kb("rnote_skip"))
+        return
+
+    if state == "rec_note":
+        note = "" if text == "-" else text[:100]
+        save_recurring(uid, st["data"], note)
+        clear_state(uid)
+        reply(recurring_view(uid), "✅ Qo‘shildi\n\n")
+        return
+
+    if state in ("rec_edit_amount", "rec_edit_day", "rec_edit_note"):
+        rid = st["data"]["id"]
+        column = {"rec_edit_amount": "amount", "rec_edit_day": "day_of_month", "rec_edit_note": "note"}[state]
+        try:
+            if state == "rec_edit_amount":
+                value = parse_amount(text)
+            elif state == "rec_edit_day":
+                value = parse_day(text)
+            else:
+                value = "" if text == "-" else text[:100]
+        except ValueError:
+            send_message(chat_id, "Noto‘g‘ri qiymat.")
+            return
+        conn = db()
+        cur = conn.cursor()
+        cur.execute(f"UPDATE recurring SET {column} = ? WHERE id = ? AND user_id = ?", (value, rid, uid))
+        conn.commit()
+        conn.close()
+        clear_state(uid)
+        view = rec_view(uid, rid)
+        if view:
+            reply(view, "✅ Saqlandi.\n\n")
+        return
+
+    # Yozuv tahriri
+    if state == "tx_edit_amount":
+        tid = st["data"]["id"]
+        try:
+            amount = parse_amount(text)
+        except ValueError:
+            send_message(chat_id, "Noto‘g‘ri summa.")
+            return
+        conn = db()
+        cur = conn.cursor()
+        cur.execute("UPDATE transactions SET amount = ? WHERE id = ? AND user_id = ?", (amount, tid, uid))
+        conn.commit()
+        conn.close()
+        clear_state(uid)
+        view = tx_view(uid, tid)
+        if view:
+            reply(view, "✅ Summa o‘zgartirildi.\n\n")
+        return
+
+    if state == "tx_edit_note":
+        tid = st["data"]["id"]
+        note = "" if text == "-" else text[:100]
+        conn = db()
+        cur = conn.cursor()
+        cur.execute("UPDATE transactions SET note = ? WHERE id = ? AND user_id = ?", (note, tid, uid))
+        conn.commit()
+        conn.close()
+        clear_state(uid)
+        view = tx_view(uid, tid)
+        if view:
+            reply(view, "✅ Izoh o‘zgartirildi.\n\n")
+        return
+
+    # Qidiruv
     if state == "waiting_search":
         conn = db()
         cur = conn.cursor()
         like = f"%{text}%"
         cur.execute("""
-            SELECT type, amount, category, note, created_at, wallet FROM transactions
+            SELECT id, type, amount, category, note, created_at, wallet, to_wallet FROM transactions
             WHERE user_id = ? AND (note LIKE ? OR CAST(amount AS TEXT) LIKE ?)
             ORDER BY id DESC LIMIT 15
         """, (uid, like, like))
         rows = cur.fetchall()
         conn.close()
         if rows:
-            send_message(chat_id, "<b>Qidiruv natijasi</b>\n\n" + format_list(rows, uid), main_menu())
+            text_out, _ = format_list(rows, uid)
+            send_message(chat_id, "<b>Qidiruv natijasi</b>\n\n" + text_out, main_menu())
         else:
             send_message(chat_id, "Hech narsa topilmadi.", main_menu())
         clear_state(uid)
@@ -982,27 +2313,45 @@ def handle_message(message):
 
     if state == "editing_cat":
         emoji, cname = split_emoji_name(text)
+        kind = st["data"].get("type", "expense")
         conn = db()
         cur = conn.cursor()
-        cur.execute("UPDATE categories SET name = ?, emoji = ? WHERE id = ? AND user_id = ?", (cname, emoji, st["data"]["id"], uid))
+        cur.execute("UPDATE categories SET name = ?, emoji = ? WHERE id = ? AND user_id = ?",
+                    (cname, emoji, st["data"]["id"], uid))
         conn.commit()
         conn.close()
-        send_message(chat_id, f"✅ Yangilandi: {emoji} {esc(cname)}", main_menu())
         clear_state(uid)
+        title = "Xarajat kategoriyalari" if kind == "expense" else "Daromad kategoriyalari"
+        cats = get_categories(uid, kind)
+        buttons = []
+        for cid_, em, nm in cats:
+            buttons.append([{"text": f"{em} {nm}", "callback_data": f"catmenu_{cid_}"}])
+        buttons.append([{"text": "➕ Yangi qo‘shish", "callback_data": f"add_cat_{kind}"}])
+        buttons.append([{"text": "⬅️ Orqaga", "callback_data": "manage_cats"}])
+        send_message(chat_id, f"✅ Yangilandi: {emoji} {esc(cname)}\n\n<b>{title}</b>", {"inline_keyboard": buttons})
         return
 
     if state == "adding_cat":
         emoji, cname = split_emoji_name(text)
+        kind = st["data"]["type"]
         conn = db()
         cur = conn.cursor()
-        cur.execute("INSERT INTO categories (user_id, type, name, emoji) VALUES (?, ?, ?, ?)", (uid, st["data"]["type"], cname, emoji))
+        cur.execute("INSERT INTO categories (user_id, type, name, emoji) VALUES (?, ?, ?, ?)",
+                    (uid, kind, cname, emoji))
         conn.commit()
         conn.close()
-        send_message(chat_id, f"✅ Qo‘shildi: {emoji} {esc(cname)}", main_menu())
         clear_state(uid)
+        title = "Xarajat kategoriyalari" if kind == "expense" else "Daromad kategoriyalari"
+        cats = get_categories(uid, kind)
+        buttons = []
+        for cid_, em, nm in cats:
+            buttons.append([{"text": f"{em} {nm}", "callback_data": f"catmenu_{cid_}"}])
+        buttons.append([{"text": "➕ Yangi qo‘shish", "callback_data": f"add_cat_{kind}"}])
+        buttons.append([{"text": "⬅️ Orqaga", "callback_data": "manage_cats"}])
+        send_message(chat_id, f"✅ Qo‘shildi: {emoji} {esc(cname)}\n\n<b>{title}</b>", {"inline_keyboard": buttons})
         return
 
-    # Holat yo'q va summa yozilsa — avtomatik yangi yozuv
+    # Holat yo'q va summa yozilsa
     try:
         amount = parse_amount(text)
     except ValueError:
@@ -1012,17 +2361,18 @@ def handle_message(message):
     send_message(chat_id, f"<b>{amount:,.0f} so‘m</b>\n\nBu nima?", type_kb())
 
 
-# ==================== ESLATMA + TAKRORLANUVCHI ====================
+# ==================== ESLATMA + TAKRORLANUVCHI + OYLIK HISOBOT ====================
 def check_reminders_and_recurring():
     now = datetime.now(TZ)
     current_time = now.strftime("%H:%M")
     today = now.strftime("%Y-%m-%d")
     day = now.day
+    month_key_now = now.strftime("%Y-%m")
 
     conn = db()
     cur = conn.cursor()
 
-    # Takrorlanuvchi to'lovlar
+    # Takrorlanuvchi
     cur.execute("SELECT id, user_id, type, amount, category, note, wallet, day_of_month, last_added FROM recurring")
     for rid, uid, t, amt, cat, note, wallet, dom, last in cur.fetchall():
         if day == dom and last != today:
@@ -1033,7 +2383,39 @@ def check_reminders_and_recurring():
             )
             cur.execute("UPDATE recurring SET last_added = ? WHERE id = ?", (today, rid))
             conn.commit()
-            send_message(uid, f"🔄 Takrorlanuvchi qo‘shildi: {amt:,.0f} so‘m")
+            icon = "🔴" if t == "expense" else "🟢"
+            send_message(uid, f"🔄 Takrorlanuvchi qo‘shildi: {icon} {amt:,.0f} so‘m")
+
+    # Oylik avtomatik hisobot (har oyning 1-kuni)
+    if day == 1:
+        cur.execute("SELECT DISTINCT user_id FROM user_settings")
+        for (uid,) in cur.fetchall():
+            cur.execute("SELECT last_monthly_report FROM user_settings WHERE user_id = ?", (uid,))
+            row = cur.fetchone()
+            if row and row[0] == month_key_now:
+                continue
+            # Oldingi oy
+            prev = (now.replace(day=1) - timedelta(days=1))
+            prev_month = prev.strftime("%Y-%m")
+            cur.execute("""
+                SELECT type, SUM(amount) FROM transactions
+                WHERE user_id = ? AND substr(created_at, 1, 7) = ?
+                AND type IN ('income', 'expense')
+                GROUP BY type
+            """, (uid, prev_month))
+            d = {r[0]: r[1] or 0 for r in cur.fetchall()}
+            inc = d.get("income", 0)
+            exp = d.get("expense", 0)
+            if inc or exp:
+                text = (
+                    f"📊 <b>O‘tgan oy hisoboti</b> ({prev.strftime('%m.%Y')})\n\n"
+                    f"Daromad: {inc:,.0f}\n"
+                    f"Xarajat: {exp:,.0f}\n"
+                    f"Farqi: <b>{inc - exp:,.0f}</b> so‘m"
+                )
+                send_message(uid, text)
+            cur.execute("UPDATE user_settings SET last_monthly_report = ? WHERE user_id = ?", (month_key_now, uid))
+            conn.commit()
 
     # Eslatmalar
     cur.execute("SELECT DISTINCT user_id FROM transactions UNION SELECT user_id FROM user_settings")
@@ -1061,7 +2443,7 @@ def check_reminders_and_recurring():
 # ==================== MAIN ====================
 def main():
     if not BOT_TOKEN:
-        log("BOT_TOKEN topilmadi! Render > Environment bo‘limida BOT_TOKEN ni kiriting.")
+        log("BOT_TOKEN topilmadi!")
         return
     log("Bot ishga tushdi (Toshkent vaqti bilan)")
     offset = 0
