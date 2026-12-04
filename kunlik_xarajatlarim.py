@@ -9,7 +9,7 @@ from zoneinfo import ZoneInfo
 
 # ==================== SOZLAMALAR ====================
 import os
-BOT_TOKEN = os.getenv("8963567656:AAEa-Vx3UIkIv8vuwbQwgiPyoETJzRmi8Tg", "")
+BOT_TOKEN = os.getenv("BOT_TOKEN", "")
 API_URL = f"https://api.telegram.org/bot{BOT_TOKEN}/"
 TZ = ZoneInfo("Asia/Tashkent")
 
