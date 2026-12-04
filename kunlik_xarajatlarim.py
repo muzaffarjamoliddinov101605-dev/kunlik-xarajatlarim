@@ -8,7 +8,8 @@ from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
 # ==================== SOZLAMALAR ====================
-BOT_TOKEN = "8963567656:AAEa-Vx3UIkIv8vuwbQwgiPyoETJzRmi8Tg"
+import os
+BOT_TOKEN = os.getenv("8963567656:AAEa-Vx3UIkIv8vuwbQwgiPyoETJzRmi8Tg", "")
 API_URL = f"https://api.telegram.org/bot{BOT_TOKEN}/"
 TZ = ZoneInfo("Asia/Tashkent")
 
@@ -211,8 +212,13 @@ def reports_kb():
         [{"text": "📉 Diagramma", "callback_data": "rep_chart"}, {"text": "⬅️ Orqaga", "callback_data": "back_main"}]
     ]}
 
-def back_only():
-    return {"inline_keyboard": [[{"text": "⬅️ Bosh menyu", "callback_data": "back_main"}]]}
+def cats_list_kb(user_id, action):
+    cats = get_categories(user_id, "expense") + get_categories(user_id, "income")
+    buttons = []
+    for cid, emoji, name in cats:
+        buttons.append([{"text": f"{emoji} {name}", "callback_data": f"{action}_cat_{cid}"}])
+    buttons.append([{"text": "⬅️ Orqaga", "callback_data": "manage_cats"}])
+    return {"inline_keyboard": buttons}
 
 # ==================== FORMAT ====================
 def get_period_data(user_id, start, end):
@@ -643,28 +649,58 @@ def handle_callback(cb):
     # Kategoriyalar (eski koddan qisqa versiya)
     if data == "manage_cats":
         kb = {"inline_keyboard": [
-            [{"text": "➕ Qo‘shish", "callback_data": "add_cat_menu"}],
-            [{"text": "✏️ Tahrirlash", "callback_data": "edit_cat_menu"}],
-            [{"text": "🗑 O‘chirish", "callback_data": "del_cat_menu"}],
+            [{"text": "🔴 Xarajat kategoriyalari", "callback_data": "cats_expense"}],
+            [{"text": "🟢 Daromad kategoriyalari", "callback_data": "cats_income"}],
             [{"text": "⬅️ Orqaga", "callback_data": "back_main"}]
         ]}
-        edit_message(chat_id, mid, "<b>Kategoriyalar</b>", kb)
+        edit_message(chat_id, mid, "<b>Kategoriyalar</b>\n\nTurini tanlang:", kb)
         answer_callback(cid)
         return
 
-    if data == "add_cat_menu":
+    if data in ("cats_expense", "cats_income"):
+        kind = "expense" if data == "cats_expense" else "income"
+        title = "Xarajat kategoriyalari" if kind == "expense" else "Daromad kategoriyalari"
+        cats = get_categories(uid, kind)
+        buttons = []
+        for cid_cat, emoji, name in cats:
+            buttons.append([{"text": f"{emoji} {name}", "callback_data": f"catmenu_{cid_cat}"}])
+        buttons.append([{"text": "➕ Yangi qo‘shish", "callback_data": f"add_cat_{kind}"}])
+        buttons.append([{"text": "⬅️ Orqaga", "callback_data": "manage_cats"}])
+        edit_message(chat_id, mid, f"<b>{title}</b>", {"inline_keyboard": buttons})
+        answer_callback(cid)
+        return
+
+    if data.startswith("catmenu_"):
+        cat_id = data.split("_")[1]
+        conn = sqlite3.connect("expenses.db")
+        cur = conn.cursor()
+        cur.execute("SELECT emoji, name, type FROM categories WHERE id = ? AND user_id = ?", (cat_id, uid))
+        row = cur.fetchone()
+        conn.close()
+        if not row:
+            answer_callback(cid, "Topilmadi", True)
+            return
+        emoji, name, kind = row
         kb = {"inline_keyboard": [
-            [{"text": "🔴 Xarajat", "callback_data": "add_cat_expense"}, {"text": "🟢 Daromad", "callback_data": "add_cat_income"}],
-            [{"text": "⬅️ Orqaga", "callback_data": "manage_cats"}]
+            [{"text": "✏️ Tahrirlash", "callback_data": f"edit_cat_{cat_id}"}],
+            [{"text": "🗑 O‘chirish", "callback_data": f"del_cat_{cat_id}"}],
+            [{"text": "⬅️ Orqaga", "callback_data": f"cats_{kind}"}]
         ]}
-        edit_message(chat_id, mid, "Turini tanlang:", kb)
+        edit_message(chat_id, mid, f"<b>{emoji} {name}</b>\n\nNima qilmoqchisiz?", kb)
         answer_callback(cid)
         return
 
-    if data in ("add_cat_expense", "add_cat_income"):
-        kind = "expense" if "expense" in data else "income"
+    if data.startswith("add_cat_"):
+        kind = data.split("_")[2]
         set_state(uid, "adding_cat", {"type": kind})
         edit_message(chat_id, mid, "Yangi kategoriya nomini yozing:\n\nMasalan: 🍔 Restoran", back_only())
+        answer_callback(cid)
+        return
+
+    if data.startswith("edit_cat_"):
+        cat_id = data.split("_")[2]
+        set_state(uid, "editing_cat", {"id": cat_id})
+        edit_message(chat_id, mid, "Yangi nomni yozing:\n\nMasalan: 🍔 Ovqat", back_only())
         answer_callback(cid)
         return
 
@@ -672,10 +708,13 @@ def handle_callback(cb):
         cat_id = data.split("_")[2]
         conn = sqlite3.connect("expenses.db")
         cur = conn.cursor()
+        cur.execute("SELECT type FROM categories WHERE id = ? AND user_id = ?", (cat_id, uid))
+        row = cur.fetchone()
+        kind = row[0] if row else "expense"
         cur.execute("DELETE FROM categories WHERE id = ? AND user_id = ?", (cat_id, uid))
         conn.commit()
         conn.close()
-        edit_message(chat_id, mid, "✅ O‘chirildi.", main_menu())
+        edit_message(chat_id, mid, "✅ O‘chirildi.", {"inline_keyboard": [[{"text": "⬅️ Orqaga", "callback_data": f"cats_{kind}"}]]})
         answer_callback(cid)
         return
 
@@ -812,6 +851,21 @@ def handle_message(message):
             send_message(chat_id, "✅ Eslatma vaqtlari yangilandi.", main_menu())
         else:
             send_message(chat_id, "Noto‘g‘ri format.")
+        clear_state(uid)
+        return
+
+    if st["state"] == "editing_cat":
+        parts = text.split(maxsplit=1)
+        if len(parts) == 2 and len(parts[0]) <= 2:
+            emoji, cname = parts
+        else:
+            emoji, cname = "📦", text
+        conn = sqlite3.connect("expenses.db")
+        cur = conn.cursor()
+        cur.execute("UPDATE categories SET name = ?, emoji = ? WHERE id = ? AND user_id = ?", (cname, emoji, st["data"]["id"], uid))
+        conn.commit()
+        conn.close()
+        send_message(chat_id, f"✅ Yangilandi: {emoji} {cname}", main_menu())
         clear_state(uid)
         return
 
